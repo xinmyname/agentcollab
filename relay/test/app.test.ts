@@ -411,3 +411,11 @@ test("invisible characters are removed from messages and titles", async () => {
   assert.equal((await call("GET", `/sessions/${created.body.id}`, ADMIN)).body.title, "Checkout hangs");
   assert.equal((await call("POST", "/join", undefined, created.body.joinCode)).body.title, "Checkout hangs");
 });
+
+test("a HAR file that is too complex is refused and not stored", async () => {
+  const { id, guest } = await joined();
+  let stored = 0;
+  store.putFile = async () => void stored++;
+  const refused = await call("POST", `/sessions/${id}/attachments?name=x.har`, guest, '{"log":[' + "[],".repeat(300_000) + "0]}");
+  assert.deepEqual([refused.status, refused.body.error, stored], [413, "too_complex", 0]);
+});

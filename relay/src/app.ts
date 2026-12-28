@@ -1,6 +1,6 @@
 import { limits as defaultLimits } from "./config.ts";
 import { matches, newId, newJoinSecret, newToken, sha256 } from "./crypto.ts";
-import { redactFile, redactText, stripInvisible } from "./redact.ts";
+import { redactFile, redactText, stripInvisible, TooComplexError } from "./redact.ts";
 import { ConflictError, type Message, type Party, type Session, type Store, type Versioned } from "./store.ts";
 
 export interface AppOptions {
@@ -268,7 +268,14 @@ export function createApp(options: AppOptions) {
     requireRoom(before);
     const name = (query.get("name") ?? "").split(/[\\/]/).at(-1)!.replace(/[^\w.() -]/g, "_").replace(/^[.\s]+/, "").slice(0, 100).trim();
     if (!name) throw new HttpError(400, "invalid_name", 'Give the file name in the "name" query parameter.');
-    const data = redactFile(await readBody(req, limits.attachmentBytes));
+    const body = await readBody(req, limits.attachmentBytes);
+    let data: Uint8Array;
+    try {
+      data = redactFile(body);
+    } catch (error) {
+      if (!(error instanceof TooComplexError)) throw error;
+      throw new HttpError(413, "too_complex", "This HAR file has too many entries to process. Send a smaller part of it.");
+    }
     if (data.length > limits.storedAttachmentBytes) {
       throw new HttpError(413, "too_large", "The file is too large once its secrets are masked. Send a smaller part of it.");
     }

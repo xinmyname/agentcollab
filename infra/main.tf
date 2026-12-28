@@ -126,7 +126,7 @@ resource "azurerm_function_app_flex_consumption" "main" {
 
   runtime_name           = "node"
   runtime_version        = "24"
-  instance_memory_in_mb  = 512
+  instance_memory_in_mb  = var.instance_memory_in_mb
   maximum_instance_count = var.maximum_instance_count
   # Requests mostly sit waiting for messages, so one instance can hold many.
   http_concurrency = 100
@@ -156,6 +156,9 @@ resource "azurerm_function_app_flex_consumption" "main" {
     STORAGE_ACCOUNT_NAME = azurerm_storage_account.main.name
     AZURE_CLIENT_ID      = azurerm_user_assigned_identity.main.client_id
 
+    # Set empty on purpose. Otherwise the provider adds a connection string holding the account key, which
+    # cannot work with shared keys disabled and stops the host using the identity settings below.
+    AzureWebJobsStorage              = ""
     AzureWebJobsStorage__accountName = azurerm_storage_account.main.name
     AzureWebJobsStorage__credential  = "managedidentity"
     AzureWebJobsStorage__clientId    = azurerm_user_assigned_identity.main.client_id

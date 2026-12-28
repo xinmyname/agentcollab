@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { redactFile, redactText } from "../src/redact.ts";
+import { redactFile, redactText, TooComplexError } from "../src/redact.ts";
 
 const jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dBjftJeZ4CVPmB92K27uhbUJU1p1r";
 const secrets: [string, string, string][] = [
@@ -137,17 +137,33 @@ for (const unit of ["a", "-eyJaaaaaaaa", "password:", "password:1", "password: "
   });
 }
 
-for (const depth of [10, 200, 1000]) {
-  test(`a HAR file nested ${depth} deep does not balloon`, () => {
-    const [head, tail] = ['{"log":' + "[".repeat(depth), "0" + "]".repeat(depth) + "}"];
-    const input = Buffer.from(head + "0,".repeat((5_000_000 - head.length - tail.length) / 2) + tail);
+const filled = (head: string, unit: string, tail: string, size = 5_000_000) =>
+  Buffer.from(head + unit.repeat(Math.floor((size - head.length - tail.length) / unit.length)) + tail);
+
+// Each of these costs far more memory to parse than its size suggests.
+for (const [name, head, unit, tail] of [
+  ["10 deep", '{"log":' + "[".repeat(10), "0,", "0" + "]".repeat(10) + "}"],
+  ["200 deep", '{"log":' + "[".repeat(200), "0,", "0" + "]".repeat(200) + "}"],
+  ["tiny arrays", '{"log":[', "[[[[]]]],", "0]}"],
+  ["tiny objects", '{"log":[', '{"a":0},', "0]}"],
+] as const) {
+  test(`refuses a crafted HAR file quickly: ${name}`, () => {
     const started = performance.now();
-    const out = redactFile(input);
-    const ms = performance.now() - started;
-    assert.ok(out.length <= input.length * 2, `${out.length} bytes`);
-    assert.ok(ms < 2000, `${Math.round(ms)} ms`);
+    assert.throws(() => redactFile(filled(head, unit, tail)), TooComplexError);
+    assert.ok(performance.now() - started < 500);
+  });
+  test(`a smaller HAR file of the same shape does not grow: ${name}`, () => {
+    const input = filled(head, unit, tail, 400_000);
+    assert.ok(redactFile(input).length <= input.length * 2);
   });
 }
+
+test("accepts a 5 MB HAR file of nothing but headers, and one full of code", () => {
+  const headers = filled('{"log":{"headers":[', '{"name":"x-request-identifier","value":"0123456789abcdef01234567"},', '{"name":"Cookie","value":"s3cr3t"}]}}');
+  const code = filled('{"log":{"text":"', "[{a:1,b:[2,3]},\\\"x\\\"],", '"}}');
+  assert.ok(!Buffer.from(redactFile(headers)).toString().includes("s3cr3t"));
+  assert.ok(redactFile(code).length > 4_000_000);
+});
 
 test("a HAR file nested too deep to process is still masked", () => {
   const depth = 200_000;

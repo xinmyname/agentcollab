@@ -164,12 +164,37 @@ function redactHar(value: unknown, parentKey = ""): unknown {
   );
 }
 
+/** The file cannot be masked within the memory available, so it must not be stored. */
+export class TooComplexError extends Error {}
+
+/**
+ * Parsing costs memory per JSON element, not per byte, and an instance has only about 100 MB to spare: a
+ * 5 MB file of tiny arrays was enough to take the relay down. A real 5 MB HAR file is mostly long
+ * strings, and has well under this many elements even if it is nothing but headers.
+ */
+const MAX_JSON_TOKENS = 400_000;
+
+function requireModestJson(text: string): void {
+  let tokens = 0;
+  let inString = false;
+  for (let i = 0; i < text.length; i++) {
+    const c = text.charCodeAt(i);
+    if (inString) {
+      if (c === 0x5c) i++; // backslash: skip what it escapes
+      else if (c === 0x22) inString = false;
+    } else if (c === 0x22) inString = true;
+    // [ { : ,
+    else if ((c === 0x5b || c === 0x7b || c === 0x3a || c === 0x2c) && ++tokens > MAX_JSON_TOKENS) throw new TooComplexError();
+  }
+}
+
 const HAR_START = /^\s*\{\s*"log"\s*:/;
 
 function redactDocument(text: string): string {
   const bom = text.startsWith("\uFEFF") ? "\uFEFF" : "";
   const body = stripInvisible(text);
   if (HAR_START.test(body)) {
+    requireModestJson(body);
     try {
       // No indentation: on deeply nested input it would multiply the size many times over.
       return bom + JSON.stringify(redactHar(JSON.parse(body)));
@@ -213,7 +238,10 @@ function detectFormat(data: Buffer): Format {
   }
 }
 
-/** Redacts text attachments in whatever encoding they use. Binary data is returned unchanged. */
+/**
+ * Redacts text attachments in whatever encoding they use. Binary data is returned unchanged.
+ * Throws TooComplexError for a HAR file that is unreasonable to parse.
+ */
 export function redactFile(input: Uint8Array): Uint8Array {
   const data = Buffer.from(input);
   const format = detectFormat(data);

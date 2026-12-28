@@ -89,3 +89,16 @@ capped at two instances and logs at 0.1 GB a day to limit the damage from abuse:
 busy all month would cost around $70.
 
 `terraform -chdir=infra destroy` removes everything, including transcripts.
+
+### If the relay stops responding: check memory first
+
+Instances have 512 MB to keep costs down, and the Functions host uses about 400 MB of that before it
+handles anything. In live testing, single 5 MB uploads were fine, but five crafted HAR files at once
+stalled the relay. **Symptoms:** requests time out or return 502 or 503, usually just after large uploads.
+
+- **Right away:** wait a few minutes, as it can recover by itself. If it doesn't, `scripts/deploy.sh`
+  brought it back in testing. Send large files one at a time, or trim them.
+- **If it keeps happening:** set `instance_memory_in_mb = 2048` in `infra/terraform.tfvars` and run
+  `terraform -chdir=infra apply`. At that size the relay
+  handled the same uploads correctly. It costs about $0.19 per
+  active hour after roughly 14 free hours a month, or around $270 for two instances busy all month.

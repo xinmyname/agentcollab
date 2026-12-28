@@ -35,3 +35,13 @@ variable "maximum_instance_count" {
   type        = number
   default     = 2
 }
+
+variable "instance_memory_in_mb" {
+  description = "Memory per instance. Execution cost scales with it."
+  type        = number
+  default     = 512
+  validation {
+    condition     = contains([512, 2048, 4096], var.instance_memory_in_mb)
+    error_message = "Flex Consumption supports 512, 2048 or 4096."
+  }
+}
