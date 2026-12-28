@@ -74,6 +74,8 @@ Know the limits:
   other side as untrusted, and the guest's agent to get its user's approval before sending. That is
   guidance, not enforcement. The real control is each person's own agent permission settings, so
   neither side should run its agent with approvals turned off.
+- **Invisible characters are removed** from messages and text files, so neither side can hide
+  instructions from the other side's human. Images can still carry hidden or tiny text.
 - **Masking of secrets is best effort.** It covers common formats in text and HAR files, not images.
 - **Messages are encrypted in transit and at rest, but not end to end.** Anyone with data access to
   the storage account can read them.

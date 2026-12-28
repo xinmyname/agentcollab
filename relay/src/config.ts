@@ -9,6 +9,8 @@ export const limits = {
   /** Table Storage's limit for one string property. Masking can make a message longer than it was sent. */
   storedMessageChars: 32 * 1024,
   attachmentBytes: 5 * 1024 * 1024,
+  /** Masking can make a file larger than it was sent, but not by this much unless it was crafted to. */
+  storedAttachmentBytes: 10 * 1024 * 1024,
   titleBytes: 200,
   messagesPerSession: 1000,
   attachmentsPerSession: 50,

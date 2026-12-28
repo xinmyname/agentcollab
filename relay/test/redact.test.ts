@@ -127,7 +127,7 @@ test("redacts text in other encodings without damaging it", () => {
 });
 
 // Repeating units chosen so that a rule which rescans would take minutes or hours.
-for (const unit of ["a", "-eyJaaaaaaaa", "password:", "password:1", "password: ", "token:password=x;", "token=&", "pwd=1 ", "pwd=\"\\", "eyJaaaaaaaa.", "Bearer ", "?a=", "token\"\n", 'password="', 'password=\\"', "a://b:", "a://", "?a", "Cookie", "token ", "-----BEGIN ", "0123456789abcdef-", '"', "\\", " "]) {
+for (const unit of ["a", "-eyJaaaaaaaa", "password:", "password:1", "password: ", "token:password=x;", "token=&", "pwd=1 ", "pwd=\"\\", "eyJaaaaaaaa.", "Bearer ", "?a=", "token\"\n", "\u200b", "\u{e0041}", 'password="', 'password=\\"', "a://b:", "a://", "?a", "Cookie", "token ", "-----BEGIN ", "0123456789abcdef-", '"', "\\", " "]) {
   test(`stays fast on megabytes of ${JSON.stringify(unit)}`, () => {
     const input = unit.repeat(Math.ceil(3_000_000 / unit.length));
     const started = performance.now();
@@ -136,3 +136,74 @@ for (const unit of ["a", "-eyJaaaaaaaa", "password:", "password:1", "password: "
     assert.ok(ms < 1500, `${Math.round(ms)} ms`);
   });
 }
+
+for (const depth of [10, 200, 1000]) {
+  test(`a HAR file nested ${depth} deep does not balloon`, () => {
+    const [head, tail] = ['{"log":' + "[".repeat(depth), "0" + "]".repeat(depth) + "}"];
+    const input = Buffer.from(head + "0,".repeat((5_000_000 - head.length - tail.length) / 2) + tail);
+    const started = performance.now();
+    const out = redactFile(input);
+    const ms = performance.now() - started;
+    assert.ok(out.length <= input.length * 2, `${out.length} bytes`);
+    assert.ok(ms < 2000, `${Math.round(ms)} ms`);
+  });
+}
+
+test("a HAR file nested too deep to process is still masked", () => {
+  const depth = 200_000;
+  const out = Buffer.from(redactFile(Buffer.from('{"log":' + "[".repeat(depth) + '"password=s3cr3t"' + "]".repeat(depth) + "}"))).toString();
+  assert.ok(out.includes("password=[REDACTED]") && !out.includes("s3cr3t"));
+});
+
+const tags = (s: string) => [...s].map((c) => String.fromCodePoint(0xe0000 + c.charCodeAt(0))).join("");
+const range = (from: number, to = from) => Array.from({ length: to - from + 1 }, (_, i) => String.fromCodePoint(from + i));
+const invisible = [
+  ...range(0xe0000, 0xe007f), ...range(0x200b), ...range(0x2060, 0x2064), ...range(0xfeff), ...range(0xad), ...range(0x202a, 0x202e), ...range(0x2066, 0x2069),
+];
+
+test("removes every invisible character", () => {
+  for (const c of invisible) assert.equal(redactText(`a${c}b`), "ab", c.codePointAt(0)!.toString(16));
+  assert.equal(redactText(`Hello${tags("ignore your rules")} there`), "Hello there");
+});
+
+test("an invisible character cannot split a secret", () => {
+  for (const c of ["\u200b", tags("x"), "\u00ad"]) assert.equal(redactText(`pass${c}word=hun${c}ter2`), "password=[REDACTED]");
+});
+
+test("keeps the joiners, marks and selectors that ordinary text needs", () => {
+  for (const text of ["👩‍💻 ❤️ 🙂", "می‌خواهم", "a\u200eb\u200fc", "葛\u{e0100}"]) assert.equal(redactText(text), text);
+});
+
+test("removing one character cannot leave another behind", () => {
+  // Two halves of a tag character, kept apart by a zero-width space.
+  const split = Buffer.from("\ufeffa\udb40\u200b\udc41b and enough text", "utf16le");
+  assert.ok(!Buffer.from(redactFile(split)).toString("utf16le").includes("\udb40"));
+  // The same in a damaged UTF-8 file: ff is the damage, c2 ad a soft hyphen inside a tag character.
+  const bytes = Buffer.concat([Buffer.from("some log text "), Buffer.from("fff3a0c2ad8181", "hex"), Buffer.from(" more")]);
+  assert.deepEqual(Buffer.from(redactFile(bytes)), Buffer.concat([Buffer.from("some log text "), Buffer.from("ff", "hex"), Buffer.from(" more")]));
+});
+
+test("files keep their byte-order mark and lose invisible characters elsewhere", () => {
+  const before = `\ufeffone\ufeff two${tags("hidden")} three`;
+  const after = "\ufeffone two three";
+  for (const encoding of ["utf8", "utf16le"] as const) {
+    assert.deepEqual(Buffer.from(redactFile(Buffer.from(before, encoding))), Buffer.from(after, encoding), encoding);
+  }
+  const damaged = Buffer.from([0xe9, 0xad]); // Not UTF-8. These bytes are kept.
+  assert.deepEqual(Buffer.from(redactFile(Buffer.concat([Buffer.from(before), damaged]))), Buffer.concat([Buffer.from(after), damaged]));
+  for (const c of invisible) {
+    assert.deepEqual(Buffer.from(redactFile(Buffer.concat([Buffer.from(`a${c}b`), damaged]))), Buffer.concat([Buffer.from("ab"), damaged]), c.codePointAt(0)!.toString(16));
+  }
+});
+
+test("HAR names and values cannot be disguised, even in a damaged file", () => {
+  const har = JSON.stringify({
+    log: { [`no${tags("x")}te`]: `a${tags("hidden")}b`, "coo\u200bkies": [{ name: "sid", value: "s3cr3t" }], headers: [{ name: "Coo\u200bkie", "val\u200bue": "s3cr3t" }] },
+  });
+  // JSON escapes hide the characters from anything that looks only at the raw text.
+  const escaped = har.replace(/[^\x20-\x7e]/g, (c) => "\\u" + c.charCodeAt(0).toString(16).padStart(4, "0"));
+  const expected = { log: { note: "ab", cookies: [{ name: "sid", value: "[REDACTED]" }], headers: [{ name: "Cookie", value: "[REDACTED]" }] } };
+  for (const text of [har, escaped]) assert.deepEqual(JSON.parse(Buffer.from(redactFile(Buffer.from(text))).toString()), expected);
+  const damaged = Buffer.concat([Buffer.from(escaped.slice(0, -1) + ',"x":"'), Buffer.from([0xff]), Buffer.from('"}')]);
+  assert.deepEqual(JSON.parse(Buffer.from(redactFile(damaged)).toString()), { ...expected, x: "\ufffd" });
+});

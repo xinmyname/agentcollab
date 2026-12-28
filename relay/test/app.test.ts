@@ -381,3 +381,33 @@ test("oversized or unauthorized bodies are refused without being read through", 
   assert.deepEqual([declared.status, undeclared.status, anonymous.status], [413, 413, 401]);
   for (const { pulled } of [declared, undeclared, anonymous]) assert.ok(pulled <= 3, `${pulled} chunks`);
 });
+
+test("an attachment that masking makes too large is refused and not stored", async () => {
+  useLimits({ storedAttachmentBytes: 1000 });
+  const { id, guest } = await joined();
+  let stored = 0;
+  const put = store.putFile.bind(store);
+  store.putFile = async (...args) => {
+    stored++;
+    await put(...args);
+  };
+  const attach = (body: string) => call("POST", `/sessions/${id}/attachments?name=a.txt`, guest, body);
+  const refused = await attach("pwd=1 ".repeat(100)); // 600 bytes, 1500 once masked
+  assert.deepEqual([refused.status, refused.body.error, stored], [413, "too_large", 0]);
+  assert.equal((await attach("pwd=1 ".repeat(60))).status, 201);
+  assert.equal(stored, 1);
+});
+
+test("invisible characters are removed from messages and titles", async () => {
+  const hidden = "\u{e0068}\u{e0069}\u200b";
+  const { id, guest } = await joined();
+  const path = `/sessions/${id}/messages`;
+  assert.equal((await call("POST", path, guest, hidden)).body.error, "empty_body");
+  await call("POST", path, guest, `seen${hidden}`);
+  assert.equal((await call("GET", path, ADMIN)).body.messages.at(-1).text, "seen");
+  assert.equal((await call("POST", "/sessions", ADMIN, hidden)).status, 400);
+  const created = await call("POST", "/sessions", ADMIN, `Checkout${hidden} hangs`);
+  assert.equal(created.body.title, "Checkout hangs");
+  assert.equal((await call("GET", `/sessions/${created.body.id}`, ADMIN)).body.title, "Checkout hangs");
+  assert.equal((await call("POST", "/join", undefined, created.body.joinCode)).body.title, "Checkout hangs");
+});

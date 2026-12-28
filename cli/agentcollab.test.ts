@@ -117,3 +117,14 @@ test("recv remembers its position, and --after leaves it alone", async () => {
   await run(["recv", ID]);
   assert.deepEqual(requests.map((r) => /after=(\d+)/.exec(r.path)?.[1]), ["0", "99", "0", "4"]);
 });
+
+test("invisible characters are escaped by recv and removed from the transcript", async () => {
+  await init();
+  const text = "seen\u{e0068}\u200b\u202e\u009b 👩‍💻";
+  reply = { title: "T\u{e0068}", state: "open", next: 1, messages: [{ seq: 1, at: "", from: "guest", kind: "text", text }] };
+  const { out } = await run(["recv", ID]);
+  assert.ok(out.includes("seen\\udb40\\udc68\\u200b\\u202e\\u009b 👩‍💻"), out);
+  assert.equal(JSON.parse(out).messages[0].text, text);
+  const transcript = (await run(["transcript", ID])).out;
+  assert.ok(transcript.startsWith("# T\n") && transcript.includes("> seen 👩‍💻\n"), JSON.stringify(transcript));
+});

@@ -72,12 +72,18 @@ async function api(method: string, path: string, body?: string | Uint8Array<Arra
 }
 const apiJson = async <T>(...args: Parameters<typeof api>) => (await (await api(...args)).json()) as T;
 
-/** Removes control characters, so guest text cannot drive the terminal. */
-const clean = (text: string) => text.replace(/\r\n?/g, "\n").replace(/[\u0000-\u0008\u000b-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/g, "");
-/** JSON.stringify leaves DEL, C1 and bidirectional controls as they are, so escape them. */
+// Characters a terminal does not show, but an agent reading the output would still see: tags, zero-width
+// characters and bidirectional controls. The relay removes them too; this is its list, in redact.ts.
+const INVISIBLE = "\\u00AD\\u200B\\u202A-\\u202E\\u2060-\\u2064\\u2066-\\u2069\\uFEFF\\uDB40\\u{E0000}-\\u{E007F}";
+const UNSAFE_TEXT = new RegExp(`[\\0-\\x08\\x0B-\\x1F\\x7F-\\x9F${INVISIBLE}]`, "gu");
+const UNSAFE_JSON = new RegExp(`[\\x7F-\\x9F${INVISIBLE}]`, "gu");
+
+/** Removes control and invisible characters, so guest text cannot drive the terminal or hide anything. */
+const clean = (text: string) => text.replace(/\r\n?/g, "\n").replace(UNSAFE_TEXT, "");
+/** JSON.stringify escapes only C0 controls, so escape the rest, one UTF-16 code unit at a time. */
 const printJson = (value: unknown) =>
   console.log(
-    JSON.stringify(value, null, 2).replace(/[\u007f-\u009f\u202a-\u202e\u2066-\u2069]/g, (c) => "\\u" + c.charCodeAt(0).toString(16).padStart(4, "0")),
+    JSON.stringify(value, null, 2).replace(UNSAFE_JSON, (c) => c.split("").map((unit) => "\\u" + unit.charCodeAt(0).toString(16).padStart(4, "0")).join("")),
   );
 
 interface Invite { id: string; title: string; joinCode: string; joinExpiresAt: string }

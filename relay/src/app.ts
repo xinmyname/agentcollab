@@ -1,6 +1,6 @@
 import { limits as defaultLimits } from "./config.ts";
 import { matches, newId, newJoinSecret, newToken, sha256 } from "./crypto.ts";
-import { redactFile, redactText } from "./redact.ts";
+import { redactFile, redactText, stripInvisible } from "./redact.ts";
 import { ConflictError, type Message, type Party, type Session, type Store, type Versioned } from "./store.ts";
 
 export interface AppOptions {
@@ -165,7 +165,7 @@ export function createApp(options: AppOptions) {
 
   async function createSession(req: Request) {
     requireDeveloper(req);
-    const title = (await readText(req, limits.titleBytes)).trim();
+    const title = stripInvisible(await readText(req, limits.titleBytes)).trim();
     if (!title) throw new HttpError(400, "invalid_title", "The title is blank.");
     const id = newId();
     const secret = newJoinSecret();
@@ -221,6 +221,7 @@ export function createApp(options: AppOptions) {
   async function postMessage(req: Request, id: string) {
     const { party } = await authorize(req, id);
     const text = redactText(await readText(req, limits.messageBytes, " Send longer content as an attachment."));
+    if (!text) throw new HttpError(400, "empty_body", "The message has no visible text.");
     if (text.length > limits.storedMessageChars) {
       throw new HttpError(413, "too_large", "The message is too long once its secrets are masked. Send it as an attachment.");
     }
@@ -268,6 +269,9 @@ export function createApp(options: AppOptions) {
     const name = (query.get("name") ?? "").split(/[\\/]/).at(-1)!.replace(/[^\w.() -]/g, "_").replace(/^[.\s]+/, "").slice(0, 100).trim();
     if (!name) throw new HttpError(400, "invalid_name", 'Give the file name in the "name" query parameter.');
     const data = redactFile(await readBody(req, limits.attachmentBytes));
+    if (data.length > limits.storedAttachmentBytes) {
+      throw new HttpError(413, "too_large", "The file is too large once its secrets are masked. Send a smaller part of it.");
+    }
     const attachmentId = newId();
     await store.putFile(id, attachmentId, data);
     try {

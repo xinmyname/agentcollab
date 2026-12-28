@@ -14,6 +14,37 @@ const KEY =
   "(?:password|passwd|pwd|passphrase|secret|(?:api|access|account|private|admin|secret)[_-]?key|(?<!unexpected )token)";
 const SENSITIVE_NAME = new RegExp(`${KEY}\\]?$|^(?:sig|code)$`, "i");
 
+/**
+ * Characters that a reader cannot see but a language model can, which would let one side hide text from
+ * the other side's human: tags, zero-width characters and bidirectional controls. U+200C, U+200D and
+ * variation selectors stay, because ordinary text needs them. The lone surrogate U+DB40 is the first
+ * half of a tag, removed so that taking out what follows it cannot complete one.
+ * The CLI has its own copy of this list.
+ */
+const INVISIBLE = /[\u00AD\u200B\u202A-\u202E\u2060-\u2064\u2066-\u2069\uFEFF\uDB40\u{E0000}-\u{E007F}]/gu;
+
+export const stripInvisible = (text: string) => text.replace(INVISIBLE, "");
+
+/**
+ * The same for the bytes of damaged UTF-8 or another 8-bit encoding. Checking the end of the output
+ * after each byte also catches a sequence that only forms once something inside it has been removed.
+ */
+function stripInvisibleBytes(data: Buffer): Buffer {
+  const out = Buffer.alloc(data.length);
+  let n = 0;
+  for (const byte of data) {
+    out[n++] = byte;
+    if (byte < 0x80 || byte > 0xbf) continue; // Every sequence below ends in a continuation byte.
+    const [a, b, c] = [out[n - 4], out[n - 3], out[n - 2]];
+    if (c === 0xc2 && byte === 0xad) n -= 2; // U+00AD
+    else if (b === 0xef && c === 0xbb && byte === 0xbf && n > 3) n -= 3; // U+FEFF, except as a byte-order mark
+    else if (b === 0xe2 && c === 0x80 && (byte === 0x8b || (byte >= 0xaa && byte <= 0xae))) n -= 3; // U+200B, U+202A-202E
+    else if (b === 0xe2 && c === 0x81 && byte >= 0xa0 && byte <= 0xa9 && byte !== 0xa5) n -= 3; // U+2060-2064, U+2066-2069
+    else if (a === 0xf3 && b === 0xa0 && (c === 0x80 || c === 0x81)) n -= 4; // U+E0000-E007F
+  }
+  return out.subarray(0, n);
+}
+
 type Rule = [RegExp, string | ((match: string, ...groups: string[]) => string)];
 const rules: Rule[] = [
   [/-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z ]*PRIVATE KEY-----|$)/g, MASK],
@@ -108,33 +139,45 @@ function redactAssignments(text: string): string {
   return out + text.slice(done);
 }
 
-export function redactText(text: string): string {
+/** Masks secrets, without first removing the invisible characters that could split one. */
+function mask(text: string): string {
   return redactAssignments(rules.reduce((out, [pattern, replacement]) => out.replace(pattern, replacement as string), text));
 }
+
+export const redactText = (text: string) => mask(stripInvisible(text));
 
 /** HAR files keep names and values in separate fields, so they need a structural pass. */
 function redactHar(value: unknown, parentKey = ""): unknown {
   if (typeof value === "string") return redactText(value);
-  if (Array.isArray(value)) return value.map((v) => redactHar(v, parentKey));
+  if (Array.isArray(value)) {
+    // In place, because a copy would nearly double the memory that a crafted file can use.
+    for (let i = 0; i < value.length; i++) value[i] = redactHar(value[i], parentKey);
+    return value;
+  }
   if (value === null || typeof value !== "object") return value;
-  const entry = value as Record<string, unknown>;
-  const named = typeof entry.name === "string" && "value" in entry;
-  const hide = named && (parentKey === "cookies" || SENSITIVE_HEADER.test(entry.name as string) || SENSITIVE_NAME.test(entry.name as string));
+  // Clean the property names first, so that they cannot be disguised from the checks below.
+  const entry: Record<string, unknown> = Object.fromEntries(Object.entries(value).map(([k, v]) => [stripInvisible(k), v]));
+  const name = typeof entry.name === "string" && "value" in entry ? stripInvisible(entry.name) : undefined;
+  const hide = name !== undefined && (parentKey === "cookies" || SENSITIVE_HEADER.test(name) || SENSITIVE_NAME.test(name));
   return Object.fromEntries(
     Object.entries(entry).map(([k, v]) => [k, hide && k === "value" ? MASK : redactHar(v, k)]),
   );
 }
 
+const HAR_START = /^\s*\{\s*"log"\s*:/;
+
 function redactDocument(text: string): string {
-  const [, bom, body] = /^(\uFEFF?)([\s\S]*)$/.exec(text)!;
-  if (/^\s*\{\s*"log"\s*:/.test(body!)) {
+  const bom = text.startsWith("\uFEFF") ? "\uFEFF" : "";
+  const body = stripInvisible(text);
+  if (HAR_START.test(body)) {
     try {
-      return bom + JSON.stringify(redactHar(JSON.parse(body!)), null, 2);
+      // No indentation: on deeply nested input it would multiply the size many times over.
+      return bom + JSON.stringify(redactHar(JSON.parse(body)));
     } catch {
       // Not valid JSON: fall through to the plain-text rules.
     }
   }
-  return bom + redactText(body!);
+  return bom + mask(body);
 }
 
 // PNG, JPEG, GIF, RIFF (WebP), ZIP, gzip, PDF
@@ -175,7 +218,14 @@ export function redactFile(input: Uint8Array): Uint8Array {
   const data = Buffer.from(input);
   const format = detectFormat(data);
   if (format === "binary") return input;
-  if (format === "utf8" || format === "latin1") return Buffer.from(redactDocument(data.toString(format)), format);
+  if (format === "utf8") return Buffer.from(redactDocument(data.toString()));
+  if (format === "latin1") {
+    const clean = stripInvisibleBytes(data);
+    const text = clean.toString("latin1");
+    // HAR is defined as UTF-8, so there read any bad bytes as U+FFFD instead of preserving them.
+    if (HAR_START.test(text.replace(/^\xEF\xBB\xBF/, ""))) return Buffer.from(redactDocument(clean.toString()));
+    return Buffer.from(mask(text), "latin1");
+  }
   const even = data.length & ~1;
   const units = data.subarray(0, even);
   if (format === "utf16be") units.swap16();
