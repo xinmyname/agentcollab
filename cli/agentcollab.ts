@@ -11,10 +11,11 @@ const HELP = `Usage: agentcollab <command>
 
   init --url URL            Create the admin key and save the relay address
   create TITLE              Start a session and print the invitation
-  invite SESSION            Issue a new join code (revokes earlier guest access)
+  invite SESSION            Issue a new join code, so the same user can reconnect.
+                            Revokes earlier guest access, but keeps the history visible
   list                      List sessions
   recv SESSION [--wait S]   Print new messages from the guest, waiting up to S seconds
-       [--after N]          Read from message N instead of the saved position
+       [--after N]          Read from message N, leaving the saved position as it is
   send SESSION [TEXT]       Send a message (from stdin if TEXT is omitted)
   attach SESSION FILE       Send a file
   download SESSION ID --out FILE
@@ -104,7 +105,7 @@ async function recv(id: string, wait: number, after?: number): Promise<Batch> {
     const batch = await apiJson<Batch>("GET", `/sessions/${id}/messages?after=${next}&wait=${left}`);
     next = batch.next;
     if (batch.messages.length || batch.state !== "open" || Date.now() >= deadline) {
-      writePrivate(cursorFile, { ...readJson<Record<string, number>>(cursorFile), [id]: next });
+      if (after === undefined) writePrivate(cursorFile, { ...readJson<Record<string, number>>(cursorFile), [id]: next });
       return batch;
     }
   }
@@ -125,19 +126,39 @@ async function transcript(id: string) {
 function init(url: string | undefined) {
   if (!url) throw new UserError("Give the relay address: agentcollab init --url URL");
   const parsed = URL.canParse(url) ? new URL(url) : undefined;
-  const local = parsed && ["localhost", "127.0.0.1"].includes(parsed.hostname);
-  if (!parsed || (parsed.protocol !== "https:" && !local)) throw new UserError("The relay address must be an https:// URL.");
+  const local = parsed && ["localhost", "127.0.0.1", "[::1]"].includes(parsed.hostname);
+  if (!parsed || !(parsed.protocol === "https:" || (parsed.protocol === "http:" && local))) {
+    throw new UserError("The relay address must be an https:// URL. Only this computer may use http://.");
+  }
   // Keep an existing key, so that changing the address does not lock the developer out.
   const adminKey = readJson<Config>(configFile)?.adminKey ?? randomBytes(32).toString("base64url");
   writePrivate(configFile, { url: parsed.origin, adminKey });
   printJson({ url: parsed.origin, config: configFile, admin_key_sha256: createHash("sha256").update(adminKey).digest("hex") });
 }
 
-async function main() {
-  const { values, positionals } = parseArgs({
+/** The most positional arguments each command takes. */
+const arity: Record<string, number> = {
+  init: 0, create: 1, invite: 1, list: 0, recv: 1, send: 2, attach: 2, download: 2, transcript: 1, close: 1, delete: 1, instructions: 0,
+};
+const takesText = ["create", "send"];
+
+function parse(argv: string[]) {
+  const help = argv.includes("--help") || argv.includes("-h");
+  if (!help && takesText.includes(argv[0] ?? "")) {
+    // These have no options, so text such as "- item" is taken as it is. A "--" separator is allowed.
+    const separator = argv.indexOf("--");
+    return { values: {}, positionals: argv.filter((_, i) => i !== separator) };
+  }
+  return parseArgs({
+    args: help ? ["--help"] : argv,
     allowPositionals: true,
-    options: { url: { type: "string" }, wait: { type: "string" }, after: { type: "string" }, out: { type: "string" }, help: { type: "boolean", short: "h" } },
+    options: { url: { type: "string" }, wait: { type: "string" }, after: { type: "string" }, out: { type: "string" }, help: { type: "boolean" } },
   });
+}
+
+async function main() {
+  const { values, positionals }: { values: { url?: string; wait?: string; after?: string; out?: string; help?: boolean }; positionals: string[] } =
+    parse(process.argv.slice(2));
   const [command, ...args] = positionals;
   const need = (index: number, name: string) => {
     const value = args[index];
@@ -157,6 +178,9 @@ async function main() {
   };
 
   if (values.help || !command) return console.log(HELP);
+  if (args.length > (arity[command] ?? Infinity)) {
+    throw new UserError(`Too many arguments for "${command}".${takesText.includes(command) ? " Put quotes around the text." : ""}`);
+  }
   switch (command) {
     case "init":
       return init(values.url);

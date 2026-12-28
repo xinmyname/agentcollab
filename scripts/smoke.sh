@@ -45,6 +45,8 @@ cmp "$work/shot.png" "$work/copy.png" && echo "ok    3 MB attachment arrives int
 head -c 5300000 /dev/zero >"$work/big"
 check "oversized attachment is refused" "$(status -X POST "$api/attachments?name=big" -H "$auth" --data-binary @"$work/big")" 413
 
+check "large anonymous upload is refused" "$(status -X POST "$url/join" --data-binary @"$work/shot.png")" 413
+check "large chunked upload is refused" "$(status -X POST "$url/join" -H 'Transfer-Encoding: chunked' --data-binary @"$work/shot.png")" 413
 check "session closes" "$(cli close "$session")" '"closed"'
 check "guest access ends" "$(status "$api/messages" -H "$auth")" 410
 check "transcript survives" "$(cli transcript "$session")" "> Any console errors?"

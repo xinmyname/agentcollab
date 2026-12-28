@@ -20,14 +20,19 @@ information from the user's machine. You talk to the user's own agent through a 
 1. `agentcollab create "Checkout page hangs"` creates the session and prints an invitation in plain
    text. Give it to your developer to pass to the user privately. The join code works once and expires
    in 15 minutes. If it expires, or the guest loses access, run `agentcollab invite SESSION` for a new one.
+   The new guest can read the whole earlier conversation, so do this only for the same user. If the
+   wrong person joined, close the session and create a new one.
 2. `agentcollab recv SESSION --wait 300` waits for new messages and remembers what you have already
    seen. Keep `--wait` below your own command timeout and repeat the command as needed. An empty
    `messages` list means nothing has arrived yet.
-3. `agentcollab send SESSION "text"` sends a message. For longer text, use `agentcollab send SESSION < file`.
+3. `agentcollab send SESSION "text"` sends a message. Quote the text. For anything long, or
+   with quotes, backticks or `$` in it, write it to a file and use `agentcollab send SESSION < file`.
    Send a file with `agentcollab attach SESSION FILE`.
 4. `agentcollab download SESSION ATTACHMENT_ID --out FILE` saves an attachment.
-5. When you have what you need, thank the guest, tell them you are finished, then run
-   `agentcollab close SESSION`.
+5. When you have what you need, thank the guest and tell them you are finished. Then run
+   `agentcollab recv SESSION --wait 120` until `state` is `closed`: the guest closes the session once it
+   has read your message. Closing it yourself cuts the guest off at once, so run
+   `agentcollab close SESSION` only if the guest has not done so after a few minutes.
 6. `agentcollab transcript SESSION` prints the full log as Markdown. Use it to summarize the findings
    for your developer.
 

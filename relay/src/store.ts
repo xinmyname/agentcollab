@@ -149,15 +149,46 @@ export class Store {
     await this.blobs.getBlockBlobClient(`${id}/${fileId}`).deleteIfExists();
   }
 
-  /** The meta row goes last, so an interrupted delete is still listed and can be retried. */
+  /**
+   * Closes the session first, so that nothing can be added behind the delete and outlive it. The meta
+   * row goes last, so an interrupted delete is still listed and can be retried. Safe to run twice at once.
+   */
   async delete(id: string): Promise<void> {
-    await this.init();
-    for await (const blob of this.blobs.listBlobsFlat({ prefix: `${id}/` })) await this.blobs.deleteBlob(blob.name);
+    await this.seal(id);
+    for await (const blob of this.blobs.listBlobsFlat({ prefix: `${id}/` })) await this.blobs.getBlobClient(blob.name).deleteIfExists();
     const keys = (await this.messages(id, 0)).map((m) => messageKey(m.seq));
     for (let i = 0; i < keys.length; i += 100) {
-      await this.table.submitTransaction(keys.slice(i, i + 100).map((rowKey) => ["delete", { partitionKey: id, rowKey }]));
+      const batch = keys.slice(i, i + 100);
+      try {
+        await this.table.submitTransaction(batch.map((rowKey) => ["delete", { partitionKey: id, rowKey }]));
+      } catch (error) {
+        if (statusOf(error) !== 404) throw error;
+        // Another delete got to some of these first, which fails the whole batch.
+        for (const rowKey of batch) await this.deleteRow(id, rowKey);
+      }
     }
-    await this.table.deleteEntity(id, META).catch((error) => {
+    await this.deleteRow(id, META);
+  }
+
+  /** Closes the session and revokes all guest access. Commits based on earlier state then conflict. */
+  private async seal(id: string): Promise<void> {
+    for (;;) {
+      const found = await this.get(id);
+      if (!found) return;
+      const { session, etag } = found;
+      if (session.status === "closed" && !session.guestHash && !session.joinHash) return;
+      try {
+        await this.table.updateEntity(toEntity({ ...session, status: "closed", guestHash: "", joinHash: "" }), "Replace", { etag });
+        return;
+      } catch (error) {
+        // Someone else changed or removed the session: look again.
+        if (![404, 412].includes(statusOf(error) ?? 0)) throw error;
+      }
+    }
+  }
+
+  private async deleteRow(id: string, rowKey: string): Promise<void> {
+    await this.table.deleteEntity(id, rowKey).catch((error) => {
       if (statusOf(error) !== 404) throw error;
     });
   }

@@ -153,7 +153,6 @@ resource "azurerm_function_app_flex_consumption" "main" {
 
   app_settings = {
     ADMIN_KEY_SHA256     = var.admin_key_sha256
-    PUBLIC_BASE_URL      = "https://${local.function_name}.azurewebsites.net"
     STORAGE_ACCOUNT_NAME = azurerm_storage_account.main.name
     AZURE_CLIENT_ID      = azurerm_user_assigned_identity.main.client_id
 

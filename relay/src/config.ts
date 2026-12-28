@@ -6,6 +6,8 @@ export const limits = {
   sessionTtlMs: DAY,
   retentionMs: 30 * DAY,
   messageBytes: 16 * 1024,
+  /** Table Storage's limit for one string property. Masking can make a message longer than it was sent. */
+  storedMessageChars: 32 * 1024,
   attachmentBytes: 5 * 1024 * 1024,
   titleBytes: 200,
   messagesPerSession: 1000,

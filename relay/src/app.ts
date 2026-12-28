@@ -1,4 +1,4 @@
-import { limits } from "./config.ts";
+import { limits as defaultLimits } from "./config.ts";
 import { matches, newId, newJoinSecret, newToken, sha256 } from "./crypto.ts";
 import { redactFile, redactText } from "./redact.ts";
 import { ConflictError, type Message, type Party, type Session, type Store, type Versioned } from "./store.ts";
@@ -10,6 +10,8 @@ export interface AppOptions {
   /** Public origin of the relay. Falls back to the request's own origin. */
   baseUrl?: string;
   now?: () => number;
+  /** Overrides for tests. */
+  limits?: Partial<typeof defaultLimits>;
 }
 
 class HttpError extends Error {
@@ -36,9 +38,13 @@ const json = (body: unknown, status = 200) =>
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 const iso = (ms: number) => new Date(ms).toISOString();
 
+/** Drops the port from "1.2.3.4:80" or "[::1]:80". A bare IPv6 address has no port to drop. */
+const withoutPort = (address: string) => address.replace(/^(\d+\.\d+\.\d+\.\d+):\d+$/, "$1").replace(/^\[(.*)\](?::\d+)?$/, "$1");
+
 export function createApp(options: AppOptions) {
   const { store, adminKeyHash, guestInstructions } = options;
   const now = options.now ?? Date.now;
+  const limits = { ...defaultLimits, ...options.limits };
   const joinAttempts = new Map<string, number>();
   let joinWindow = 0;
 
@@ -77,8 +83,16 @@ export function createApp(options: AppOptions) {
   async function readBody(req: Request, max: number, hint = ""): Promise<Uint8Array> {
     const tooLarge = () => new HttpError(413, "too_large", `The limit is ${max} bytes.${hint}`);
     if (Number(req.headers.get("content-length") ?? 0) > max) throw tooLarge();
-    const data = new Uint8Array(await req.arrayBuffer());
-    if (data.length > max) throw tooLarge();
+    // The header can be missing or wrong, so also stop reading once the limit is passed.
+    const chunks: Uint8Array[] = [];
+    let size = 0;
+    // On refusal the rest is left unread, not cancelled: cancelling would break the connection.
+    for await (const chunk of req.body?.values({ preventCancel: true }) ?? []) {
+      size += chunk.length;
+      if (size > max) throw tooLarge();
+      chunks.push(chunk);
+    }
+    const data = Buffer.concat(chunks);
     if (data.length === 0) throw new HttpError(400, "empty_body", "The request body is empty.");
     return data;
   }
@@ -141,7 +155,7 @@ export function createApp(options: AppOptions) {
       joinAttempts.clear();
     }
     // Azure's front end appends the real client address last; earlier entries can be forged.
-    const client = req.headers.get("x-forwarded-for")?.split(",").at(-1)?.trim().replace(/:\d+$/, "") ?? "local";
+    const client = withoutPort(req.headers.get("x-forwarded-for")?.split(",").at(-1)?.trim() ?? "local");
     const count = (joinAttempts.get(client) ?? 0) + 1;
     joinAttempts.set(client, count);
     if (count > limits.joinAttemptsPerMinute) throw new HttpError(429, "rate_limited", "Too many join attempts. Wait a minute.");
@@ -152,6 +166,7 @@ export function createApp(options: AppOptions) {
   async function createSession(req: Request) {
     requireDeveloper(req);
     const title = (await readText(req, limits.titleBytes)).trim();
+    if (!title) throw new HttpError(400, "invalid_title", "The title is blank.");
     const id = newId();
     const secret = newJoinSecret();
     const session: Session = {
@@ -170,7 +185,10 @@ export function createApp(options: AppOptions) {
     return json({ ...view(session), joinCode: `${id}-${secret}`, joinExpiresAt: session.joinExpiresAt }, 201);
   }
 
-  /** Issues a fresh join code and cuts off any guest who already joined. */
+  /**
+   * Issues a fresh join code and cuts off any guest who already joined. The new guest sees the earlier
+   * conversation: this is for the same user reconnecting.
+   */
   async function reinvite(req: Request, id: string) {
     requireDeveloper(req);
     const secret = newJoinSecret();
@@ -203,6 +221,9 @@ export function createApp(options: AppOptions) {
   async function postMessage(req: Request, id: string) {
     const { party } = await authorize(req, id);
     const text = redactText(await readText(req, limits.messageBytes, " Send longer content as an attachment."));
+    if (text.length > limits.storedMessageChars) {
+      throw new HttpError(413, "too_large", "The message is too long once its secrets are masked. Send it as an attachment.");
+    }
     const session = await append(id, (s) => {
       requireCapacity(s);
       requireSameGuest(req, party, s);
@@ -244,7 +265,7 @@ export function createApp(options: AppOptions) {
       if (s.attachments >= limits.attachmentsPerSession) throw new HttpError(429, "attachment_limit", "This session has reached its attachment limit.");
     };
     requireRoom(before);
-    const name = (query.get("name") ?? "").split(/[\\/]/).at(-1)!.replace(/[^\w.() -]/g, "_").replace(/^\.+/, "").slice(0, 100);
+    const name = (query.get("name") ?? "").split(/[\\/]/).at(-1)!.replace(/[^\w.() -]/g, "_").replace(/^[.\s]+/, "").slice(0, 100).trim();
     if (!name) throw new HttpError(400, "invalid_name", 'Give the file name in the "name" query parameter.');
     const data = redactFile(await readBody(req, limits.attachmentBytes));
     const attachmentId = newId();
@@ -331,11 +352,18 @@ export function createApp(options: AppOptions) {
       }
     },
 
-    /** Deletes sessions past the retention period. Returns how many were removed. */
-    async purge(): Promise<number> {
+    /** Deletes sessions past the retention period. One failure does not stop the rest. */
+    async purge(): Promise<{ purged: number; failed: string[] }> {
       const old = (await store.list()).filter((s) => Date.parse(s.createdAt) + limits.retentionMs <= now());
-      for (const s of old) await store.delete(s.id);
-      return old.length;
+      const failed: string[] = [];
+      for (const s of old) {
+        try {
+          await store.delete(s.id);
+        } catch {
+          failed.push(s.id);
+        }
+      }
+      return { purged: old.length - failed.length, failed };
     },
   };
 }

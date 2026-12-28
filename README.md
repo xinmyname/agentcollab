@@ -25,10 +25,11 @@ Needs Node 24+, Terraform, and the Azure CLI signed in with `az login`.
 
 ```sh
 npm install -g ./cli        # links the agentcollab command to this folder
-agentcollab init --url https://func-agentcollab-dev-westus2.azurewebsites.net
+agentcollab init --url https://func-agentcollab-dev-westus2.azurewebsites.net   # provisional address
 cp infra/terraform.tfvars.example infra/terraform.tfvars   # fill in both values
 terraform -chdir=infra init
 terraform -chdir=infra apply
+agentcollab init --url "$(terraform -chdir=infra output -raw relay_url)"        # the real address, same key
 scripts/deploy.sh
 scripts/smoke.sh            # checks the live relay end to end
 ```
@@ -63,6 +64,9 @@ scripts/dev.sh              # local relay on port 7071; also needs Azure Functio
 - **Storage** accepts only the app's managed identity. Shared keys and public access are disabled.
 - **Retention** is 30 days, enforced by a daily purge.
 - **Either side can end a session** at any time.
+- **A new join code keeps the history.** `agentcollab invite` is for the same user reconnecting, and
+  whoever uses the new code can read the earlier conversation. If the wrong person joined, close the
+  session and create a new one.
 
 Know the limits:
 

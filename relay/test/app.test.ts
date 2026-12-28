@@ -19,7 +19,11 @@ const ADMIN = "test-admin-key";
 let azurite: ChildProcess;
 let folder: string;
 let clock = 0;
+let store: Store;
 let app: ReturnType<typeof createApp>;
+const useLimits = (overrides: Partial<typeof limits>) => {
+  app = createApp({ store, adminKeyHash: sha256(ADMIN), guestInstructions: "Relay: {{RELAY_URL}}", now: () => Date.now() + clock, limits: overrides });
+};
 
 before(async () => {
   folder = await mkdtemp(join(tmpdir(), "azurite-"));
@@ -39,12 +43,8 @@ after(async () => {
 });
 beforeEach(() => {
   clock = 0;
-  app = createApp({
-    store: Store.fromEnv({ STORAGE_CONNECTION_STRING: connection }),
-    adminKeyHash: sha256(ADMIN),
-    guestInstructions: "Relay: {{RELAY_URL}}",
-    now: () => Date.now() + clock,
-  });
+  store = Store.fromEnv({ STORAGE_CONNECTION_STRING: connection });
+  useLimits({});
 });
 
 async function call(method: string, path: string, token?: string, body?: string | Uint8Array<ArrayBuffer>, headers: Record<string, string> = {}) {
@@ -134,10 +134,15 @@ test("join attempts are limited per client address", async () => {
 
 test("a new invitation revokes the earlier guest", async () => {
   const { id, guest } = await joined();
+  await call("POST", `/sessions/${id}/messages`, ADMIN, "earlier");
   const again = await call("POST", `/sessions/${id}/invite`, ADMIN);
   assert.equal(again.status, 201);
   assert.equal((await call("GET", `/sessions/${id}`, guest)).status, 401);
-  assert.equal((await call("POST", "/join", undefined, again.body.joinCode)).status, 200);
+  const rejoined = await call("POST", "/join", undefined, again.body.joinCode);
+  assert.equal(rejoined.status, 200);
+  // Deliberate: the same user reconnecting keeps the earlier conversation.
+  const history = await call("GET", `/sessions/${id}/messages?all=true`, rejoined.body.token);
+  assert.deepEqual(history.body.messages.map((m: any) => m.text).slice(0, 2), ["The guest agent joined.", "earlier"]);
 });
 
 test("closing ends guest access but keeps the log for the developer", async () => {
@@ -235,12 +240,144 @@ test("delete removes a session, and purge removes only old ones", async () => {
   assert.equal((await call("GET", `/sessions/${id}`, ADMIN)).status, 404);
   assert.equal((await call("GET", `/sessions/${id}/attachments/${file.body.attachmentId}`, ADMIN)).status, 404);
   const kept = await open();
-  assert.equal(await app.purge(), 0);
+  assert.deepEqual(await app.purge(), { purged: 0, failed: [] });
   clock = limits.retentionMs + 60_000;
-  assert.ok((await app.purge()) >= 1);
+  assert.ok((await app.purge()).purged >= 1);
   assert.equal((await call("GET", `/sessions/${kept.id}`, ADMIN)).status, 404);
 });
 
 test("instructions are public and carry the relay address", async () => {
   assert.equal((await call("GET", "/instructions")).raw.toString(), "Relay: https://relay.test");
+});
+
+test("nothing can be added behind a delete", async () => {
+  const { id, guest } = await joined();
+  await call("POST", `/sessions/${id}/messages`, guest, "hello");
+  const list = store.messages.bind(store);
+  const late: number[] = [];
+  store.messages = async (...args) => {
+    const found = await list(...args);
+    // Lands after the delete has listed what to remove.
+    late.push((await call("POST", `/sessions/${id}/messages`, ADMIN, "late")).status);
+    late.push((await call("POST", `/sessions/${id}/attachments?name=a.txt`, guest, "late")).status);
+    return found;
+  };
+  assert.equal((await call("DELETE", `/sessions/${id}`, ADMIN)).status, 200);
+  assert.deepEqual(late, [410, 401]);
+  assert.deepEqual(await list(id, 0), []);
+});
+
+test("simultaneous deletes all succeed", async () => {
+  const { id, guest } = await joined();
+  for (let i = 0; i < 5; i++) await call("POST", `/sessions/${id}/messages`, guest, `m${i}`);
+  for (let i = 0; i < 3; i++) await call("POST", `/sessions/${id}/attachments?name=a.txt`, guest, "data");
+  const results = await Promise.all(Array.from({ length: 5 }, () => call("DELETE", `/sessions/${id}`, ADMIN)));
+  assert.deepEqual(results.map((r) => r.status), [200, 200, 200, 200, 200]);
+  assert.deepEqual(await store.messages(id, 0), []);
+});
+
+test("a message that masking makes too long is refused, not failed", async () => {
+  const { id, guest } = await joined();
+  const path = `/sessions/${id}/messages`;
+  assert.equal((await call("POST", path, guest, "pwd=1 ".repeat(2666))).status, 413);
+  // "pwd=[REDACTED] " is 15 characters, so this is stored as 32,760 of the 32,768 allowed.
+  assert.equal((await call("POST", path, guest, "pwd=1 ".repeat(2184))).status, 201);
+});
+
+test("blank titles and attachment names are refused", async () => {
+  assert.equal((await call("POST", "/sessions", ADMIN, "  \n ")).status, 400);
+  const { id, guest } = await joined();
+  for (const name of ["%20%20", "..", ".%20."]) {
+    assert.equal((await call("POST", `/sessions/${id}/attachments?name=${name}`, guest, "x")).status, 400, name);
+  }
+});
+
+test("join limits tell IPv6 clients apart and ignore ports", async () => {
+  clock = 60_000 - (Date.now() % 60_000) + 5_000;
+  useLimits({ joinAttemptsPerMinute: 1 });
+  const attempt = async (ip: string) => (await call("POST", "/join", undefined, "nonsense", { "x-forwarded-for": ip })).status;
+  assert.deepEqual(
+    [await attempt("2001:db8::1234"), await attempt("2001:db8::5678"), await attempt("[2001:db8::1234]:443"), await attempt("3.3.3.3:1"), await attempt("3.3.3.3:2")],
+    [403, 403, 429, 403, 429],
+  );
+});
+
+test("a session stops accepting messages and attachments at its limits", async () => {
+  useLimits({ messagesPerSession: 3, attachmentsPerSession: 1 });
+  const { id, guest } = await joined(); // Joining is message 1.
+  const attach = () => call("POST", `/sessions/${id}/attachments?name=a.txt`, guest, "x");
+  assert.equal((await attach()).status, 201);
+  assert.equal((await attach()).body.error, "attachment_limit");
+  assert.equal((await call("POST", `/sessions/${id}/messages`, guest, "x")).status, 201);
+  assert.equal((await call("POST", `/sessions/${id}/messages`, guest, "x")).body.error, "message_limit");
+  // It can still be closed.
+  assert.equal((await call("POST", `/sessions/${id}/close`, guest)).status, 200);
+});
+
+test("closed and expired sessions cannot be reopened or closed again", async () => {
+  const a = await joined();
+  await call("POST", `/sessions/${a.id}/close`, ADMIN);
+  const b = await joined();
+  assert.equal((await call("POST", `/sessions/${a.id}/invite`, ADMIN)).status, 410);
+  assert.equal((await call("POST", `/sessions/${a.id}/close`, ADMIN)).status, 410);
+  clock = limits.sessionTtlMs + 1000;
+  assert.equal((await call("POST", `/sessions/${b.id}/invite`, ADMIN)).status, 410);
+  assert.equal((await call("POST", `/sessions/${b.id}/close`, ADMIN)).status, 410);
+});
+
+test("a new invitation interrupts a waiting guest", async () => {
+  const { id, guest } = await joined();
+  const waiting = call("GET", `/sessions/${id}/messages?after=1&wait=20`, guest);
+  await new Promise((r) => setTimeout(r, 200));
+  await call("POST", `/sessions/${id}/invite`, ADMIN);
+  assert.equal((await waiting).status, 401);
+});
+
+test("a failed attachment leaves no file behind", async () => {
+  const { id, guest } = await joined();
+  const put = store.putFile.bind(store);
+  let fileId = "";
+  store.putFile = async (session, file, data) => {
+    fileId = file;
+    await put(session, file, data);
+    assert.ok(await store.getFile(session, file));
+    await call("POST", `/sessions/${id}/close`, ADMIN);
+  };
+  assert.equal((await call("POST", `/sessions/${id}/attachments?name=a.txt`, guest, "x")).status, 410);
+  assert.equal(await store.getFile(id, fileId), undefined);
+});
+
+test("one failed delete does not stop the purge", async () => {
+  const ids = [(await open()).id, (await open()).id, (await open()).id];
+  const remove = store.delete.bind(store);
+  store.delete = async (id) => {
+    if (id === ids[1]) throw new Error("storage unavailable");
+    await remove(id);
+  };
+  clock = limits.retentionMs + 60_000;
+  assert.deepEqual((await app.purge()).failed, [ids[1]]);
+  assert.equal(await store.get(ids[0]!), undefined);
+  assert.equal(await store.get(ids[2]!), undefined);
+  await remove(ids[1]!);
+});
+
+test("oversized or unauthorized bodies are refused without being read through", async () => {
+  const { id } = await open();
+  const send = async (path: string, headers: Record<string, string>) => {
+    let pulled = 0;
+    const body = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        pulled++;
+        if (pulled > 100) controller.close();
+        else controller.enqueue(new Uint8Array(1024));
+      },
+    });
+    const res = await app.handle(new Request(`https://relay.test${path}`, { method: "POST", body, headers, duplex: "half" } as RequestInit));
+    return { status: res.status, pulled };
+  };
+  const declared = await send("/join", { "content-length": "102400" });
+  const undeclared = await send("/join", {});
+  const anonymous = await send(`/sessions/${id}/attachments?name=a`, {});
+  assert.deepEqual([declared.status, undeclared.status, anonymous.status], [413, 413, 401]);
+  for (const { pulled } of [declared, undeclared, anonymous]) assert.ok(pulled <= 3, `${pulled} chunks`);
 });

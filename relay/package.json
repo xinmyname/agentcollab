@@ -10,7 +10,7 @@
   "scripts": {
     "typecheck": "tsc",
     "build": "node build.mjs",
-    "test": "node --test --test-timeout=30000 \"test/*.test.ts\"",
+    "test": "node --test --test-timeout=30000 \"test/*.test.ts\" \"../cli/*.test.ts\"",
     "azurite": "azurite --silent --disableTelemetry --location ../.azurite --skipApiVersionCheck"
   },
   "dependencies": {
