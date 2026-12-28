@@ -1,0 +1,85 @@
+# AgentCollab
+
+Lets your coding agent talk to a user's coding agent, to collect what you need to debug a problem in
+your web application. Works with any agent that can run `curl`, including Claude Code, Antigravity
+and OpenCode. The user installs nothing.
+
+```
+your agent ── agentcollab CLI ──► relay (Azure Functions) ◄── curl ── user's agent
+                                      │
+                                 full transcript
+```
+
+## Use it
+
+1. Tell your agent, in your web application's project: "Run `agentcollab instructions`, then start a
+   session about the checkout problem."
+2. It prints an invitation. Send that to the user privately, and they paste it into their agent.
+3. The two agents talk. Your agent reports back, and `agentcollab transcript SESSION` prints the log.
+
+`agentcollab --help` lists every command.
+
+## Set up
+
+Needs Node 24+, Terraform, and the Azure CLI signed in with `az login`.
+
+```sh
+npm install -g ./cli        # links the agentcollab command to this folder
+agentcollab init --url https://func-agentcollab-dev-westus2.azurewebsites.net
+cp infra/terraform.tfvars.example infra/terraform.tfvars   # fill in both values
+terraform -chdir=infra init
+terraform -chdir=infra apply
+scripts/deploy.sh
+scripts/smoke.sh            # checks the live relay end to end
+```
+
+`init` creates your admin key in `~/.config/agentcollab/config.json` and prints its hash for
+`terraform.tfvars`. To replace the key, delete that file, run `init` again, and re-apply.
+
+Terraform state is kept locally in `infra/` and is not committed. Back it up, or move it to a remote
+backend if more than one person deploys.
+
+## Develop
+
+```sh
+npm --prefix relay ci
+npm --prefix relay test     # starts its own storage emulator
+scripts/dev.sh              # local relay on port 7071; also needs Azure Functions Core Tools
+```
+
+| Folder | Contents |
+|---|---|
+| `relay/` | The Azure Functions app |
+| `cli/` | The developer's command |
+| `instructions/` | What each agent is told. `guest.md` is served by the relay |
+| `infra/` | Terraform |
+
+## Security
+
+- **Join codes** are 128-bit, work once, and expire after 15 minutes. The guest's token covers one
+  session and stops working when the session closes, after 24 hours, or when you issue a new code.
+- **Your admin key** stays on your machine. Azure and the Terraform state hold only its hash, as with
+  join codes and guest tokens.
+- **Storage** accepts only the app's managed identity. Shared keys and public access are disabled.
+- **Retention** is 30 days, enforced by a daily purge.
+- **Either side can end a session** at any time.
+
+Know the limits:
+
+- **Agents can be manipulated through messages.** Both sets of instructions tell the agent to treat the
+  other side as untrusted, and the guest's agent to get its user's approval before sending. That is
+  guidance, not enforcement. The real control is each person's own agent permission settings, so
+  neither side should run its agent with approvals turned off.
+- **Masking of secrets is best effort.** It covers common formats in text and HAR files, not images.
+- **Messages are encrypted in transit and at rest, but not end to end.** Anyone with data access to
+  the storage account can read them.
+- **Whoever redeems the join code first is the guest,** so send invitations privately.
+
+## Cost
+
+Expect less than $1 a month in light use. The app scales to zero, and at 512 MB costs about $0.05 per
+hour of active use after roughly 55 free hours a month. Storage and logs add cents. Scale-out is
+capped at two instances and logs at 0.1 GB a day to limit the damage from abuse: two instances kept
+busy all month would cost around $70.
+
+`terraform -chdir=infra destroy` removes everything, including transcripts.
