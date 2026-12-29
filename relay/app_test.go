@@ -18,6 +18,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -46,7 +47,8 @@ var (
 func TestMain(m *testing.M) {
 	code := m.Run()
 	if azuriteCmd != nil && azuriteCmd.Process != nil {
-		_ = azuriteCmd.Process.Kill()
+		// The whole group, because npx runs Azurite in a child that would otherwise keep the ports.
+		_ = syscall.Kill(-azuriteCmd.Process.Pid, syscall.SIGKILL)
 		_, _ = azuriteCmd.Process.Wait()
 	}
 	if azuriteDir != "" {
@@ -80,6 +82,7 @@ func startAzurite(t *testing.T) {
 			azuriteErr = errors.New("azurite not found in PATH (install azurite or ensure npx is available)")
 			return
 		}
+		cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 		if err := cmd.Start(); err != nil {
 			azuriteErr = err
 			return
@@ -940,5 +943,104 @@ func TestAppTooComplexHARRefusedAndNotStored(t *testing.T) {
 	refused := h.call("POST", "/sessions/"+id+"/attachments?name=x.har", guest, `{"log":[`+strings.Repeat("[],", 300_000)+"0]}", nil)
 	if refused.status != 413 || refused.body["error"] != "too_complex" || stored != 0 {
 		t.Fatalf("refused=%d %v stored=%d", refused.status, refused.body, stored)
+	}
+}
+
+func TestAppJoinLimitUsesLastForwardedLine(t *testing.T) {
+	h := newHarness(t)
+	h.useLimits(func(l *Limits) { l.JoinAttemptsPerMinute = 1 })
+	now := time.Now()
+	h.app.now = func() time.Time { return now }
+	var got []int
+	for _, forged := range []string{"6.6.6.6", "7.7.7.7"} {
+		req := httptest.NewRequest("POST", "https://relay.test/join", strings.NewReader("nonsense"))
+		req.Header.Add("X-Forwarded-For", forged)
+		req.Header.Add("X-Forwarded-For", "1.1.1.1:99")
+		rec := httptest.NewRecorder()
+		h.app.ServeHTTP(rec, req)
+		got = append(got, rec.Code)
+	}
+	if want := []int{403, 429}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("got %v, want %v", got, want)
+	}
+}
+
+func TestAppJoinCodeWithByteOrderMark(t *testing.T) {
+	h := newHarness(t)
+	_, code := h.open()
+	if res := h.call("POST", "/join", "", "\uFEFF"+code+"\r\n", nil); res.status != 200 {
+		t.Fatalf("got %d %s", res.status, res.raw)
+	}
+}
+
+func TestAppUnencodedAttachmentNames(t *testing.T) {
+	h := newHarness(t)
+	id, _, guest := h.joined()
+	want := []string{"cpu-100_.log", "a_b.log", "my file.log", "x_zz.log", "caf_.log"}
+	for _, raw := range []string{"cpu-100%.log", "a;b.log", "my+file%2Elog", "x%zz.log", "caf%C3%A9.log&name=other"} {
+		if res := h.call("POST", "/sessions/"+id+"/attachments?name="+raw, guest, "x", nil); res.status != 201 {
+			t.Errorf("%s: got %d %s", raw, res.status, res.raw)
+		}
+	}
+	var got []string
+	for _, m := range messagesFrom(t, h.call("GET", "/sessions/"+id+"/messages?after=1", testAdminKey, nil, nil).body) {
+		got = append(got, m["name"].(string))
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("got %q, want %q", got, want)
+	}
+}
+
+// disconnectDuringPut posts an attachment whose client goes away right after the file is stored.
+func disconnectDuringPut(h *appHarness, id, guest string, during func()) (fileID string, status int) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	h.store.onPutFile = func(putCtx context.Context, sid, fid string, data []byte) error {
+		fileID = fid
+		err := h.store.AzureStore.PutFile(putCtx, sid, fid, data)
+		during()
+		cancel()
+		return err
+	}
+	req := httptest.NewRequest("POST", "https://relay.test/sessions/"+id+"/attachments?name=a.txt", strings.NewReader("x")).WithContext(ctx)
+	req.Header.Set("Authorization", "Bearer "+guest)
+	rec := httptest.NewRecorder()
+	h.app.ServeHTTP(rec, req)
+	return fileID, rec.Code
+}
+
+func TestAppDisconnectNeverOrphansAttachment(t *testing.T) {
+	h := newHarness(t)
+	id, _, guest := h.joined()
+	fileID, status := disconnectDuringPut(h, id, guest, func() {})
+	msgs := messagesFrom(t, h.call("GET", "/sessions/"+id+"/messages?after=1", testAdminKey, nil, nil).body)
+	if status != 201 || len(msgs) != 1 || msgs[0]["attachmentId"] != fileID {
+		t.Fatalf("status %d, messages %v", status, msgs)
+	}
+
+	fileID, status = disconnectDuringPut(h, id, guest, func() {
+		h.call("POST", "/sessions/"+id+"/close", testAdminKey, nil, nil)
+	})
+	if status != 410 {
+		t.Fatalf("got %d, want 410", status)
+	}
+	if _, ok, err := h.store.GetFile(context.Background(), id, fileID); ok || err != nil {
+		t.Fatalf("file left behind: ok=%v err=%v", ok, err)
+	}
+}
+
+func TestAppMasksOneAttachmentAtATime(t *testing.T) {
+	h := newHarness(t)
+	h.app.masking <- struct{}{} // Another upload is being masked.
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	if _, err := h.app.maskFile(ctx, []byte("x")); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("did not wait its turn: %v", err)
+	}
+	<-h.app.masking
+	for range 2 {
+		if out, err := h.app.maskFile(context.Background(), []byte("x")); err != nil || string(out) != "x" {
+			t.Fatalf("got %q, %v", out, err)
+		}
 	}
 }

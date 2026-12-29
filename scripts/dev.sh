@@ -8,10 +8,11 @@ export AGENTCOLLAB_HOME="$PWD/.azurite/profile"
 hash=$(go run ./cli/agentcollab init --url http://localhost:7071 | sed -n 's/.*"admin_key_sha256":[[:space:]]*"\([^"]*\)".*/\1/p')
 
 rm -rf relay/dist
-mkdir -p relay/dist/relay relay/dist/purge
+mkdir -p relay/dist/relay relay/dist/root relay/dist/purge
 go build -o relay/dist/handler ./relay
 cp relay/host.json relay/dist/host.json
 cp relay/functions/relay/function.json relay/dist/relay/function.json
+cp relay/functions/root/function.json relay/dist/root/function.json
 cp relay/functions/purge/function.json relay/dist/purge/function.json
 
 if command -v azurite >/dev/null 2>&1; then

@@ -8,6 +8,7 @@ import (
 	"log"
 	"net/http"
 	"os"
+	"runtime/debug"
 	"strings"
 
 	"agentcollab/instructions"
@@ -46,7 +47,14 @@ type customHandlerResponse struct {
 	ReturnValue any            `json:"ReturnValue,omitempty"`
 }
 
+// memoryLimit makes Go collect garbage sooner as the heap nears it. The smallest instance has only about
+// 100 MB to spare beside the Functions host. It is a soft limit, and GOMEMLIMIT overrides it.
+const memoryLimit = 64 << 20
+
 func main() {
+	if os.Getenv("GOMEMLIMIT") == "" {
+		debug.SetMemoryLimit(memoryLimit)
+	}
 	store, err := NewAzureStoreFromEnv(os.Getenv)
 	if err != nil {
 		log.Fatalf("store setup failed: %v", err)

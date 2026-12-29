@@ -18,6 +18,8 @@ instructions=$(sed -n 's/^Instructions: //p' <<<"$invite")
 url=${instructions%/instructions}
 
 check "instructions carry the relay address" "$(curl -sS "$instructions")" "$url/join"
+check "bare address serves the instructions" "$(curl -sS "$url/")" "$url/join"
+check "purge is not public" "$(status -X POST "$url/purge")" 404
 joined=$(curl -sS -X POST "$url/join" --data-raw "$code")
 token=$(field token <<<"$joined")
 auth="Authorization: Bearer $token"

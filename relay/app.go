@@ -45,6 +45,10 @@ type App struct {
 	joinMu       sync.Mutex
 	joinWindow   int64
 	joinAttempts map[string]int
+
+	// masking lets one attachment through at a time. Masking a crafted HAR file takes most of the memory
+	// that the smallest instance has to spare.
+	masking chan struct{}
 }
 
 type httpError struct {
@@ -129,6 +133,7 @@ func NewApp(opts AppOptions) *App {
 		limits:            lim,
 		onError:           onErr,
 		joinAttempts:      make(map[string]int),
+		masking:           make(chan struct{}, 1),
 	}
 }
 
@@ -251,7 +256,8 @@ func readText(r *http.Request, max int, hint string) (string, error) {
 	if !utf8.Valid(data) {
 		return "", errHTTP(http.StatusBadRequest, "invalid_encoding", "The request body must be UTF-8 text.")
 	}
-	return string(data), nil
+	// Some tools, such as Windows PowerShell, start UTF-8 files with a byte-order mark.
+	return strings.TrimPrefix(string(data), "\uFEFF"), nil
 }
 
 func sleepContext(ctx context.Context, d time.Duration) error {
@@ -361,7 +367,8 @@ func (a *App) limitJoins(r *http.Request) error {
 	}
 	// Azure's front end appends the real client address last; earlier entries can be forged.
 	client := "local"
-	if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
+	// They can also arrive as separate header lines.
+	if xff := strings.Join(r.Header.Values("X-Forwarded-For"), ","); xff != "" {
 		parts := strings.Split(xff, ",")
 		client = withoutPort(strings.TrimSpace(parts[len(parts)-1]))
 	}
@@ -519,6 +526,38 @@ func (a *App) postMessage(w http.ResponseWriter, r *http.Request, id string) err
 	return nil
 }
 
+// parseQuery is a lenient url.ParseQuery, which drops any parameter containing ";" or a stray "%".
+// Guests build URLs by hand, so accept those characters as they are.
+func parseQuery(raw string) url.Values {
+	query := url.Values{}
+	for _, pair := range strings.Split(raw, "&") {
+		if pair == "" {
+			continue
+		}
+		key, value, _ := strings.Cut(pair, "=")
+		key = unescapeLenient(key)
+		query[key] = append(query[key], unescapeLenient(value))
+	}
+	return query
+}
+
+func unescapeLenient(s string) string {
+	var b strings.Builder
+	for i := 0; i < len(s); i++ {
+		switch {
+		case s[i] == '+':
+			b.WriteByte(' ')
+		case s[i] == '%' && i+2 < len(s) && isHex(s[i+1]) && isHex(s[i+2]):
+			v, _ := strconv.ParseUint(s[i+1:i+3], 16, 8)
+			b.WriteByte(byte(v))
+			i += 2
+		default:
+			b.WriteByte(s[i])
+		}
+	}
+	return b.String()
+}
+
 func parseNonNegIntQuery(q url.Values, name string) (int, error) {
 	if !q.Has(name) {
 		return 0, nil
@@ -620,6 +659,17 @@ func sanitizeAttachmentName(raw string) string {
 	return strings.TrimSpace(name)
 }
 
+// maskFile runs redactFile, waiting for its turn.
+func (a *App) maskFile(ctx context.Context, body []byte) ([]byte, error) {
+	select {
+	case a.masking <- struct{}{}:
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+	defer func() { <-a.masking }()
+	return redactFile(body)
+}
+
 func (a *App) postAttachment(w http.ResponseWriter, r *http.Request, id string, query url.Values) error {
 	auth, err := a.authorize(r.Context(), r, id)
 	if err != nil {
@@ -645,7 +695,7 @@ func (a *App) postAttachment(w http.ResponseWriter, r *http.Request, id string, 
 	if err != nil {
 		return err
 	}
-	data, err := redactFile(body)
+	data, err := a.maskFile(r.Context(), body)
 	if err != nil {
 		if errors.Is(err, ErrTooComplex) {
 			return errHTTP(http.StatusRequestEntityTooLarge, "too_complex", "This HAR file has too many entries to process. Send a smaller part of it.")
@@ -656,10 +706,14 @@ func (a *App) postAttachment(w http.ResponseWriter, r *http.Request, id string, 
 		return errHTTP(http.StatusRequestEntityTooLarge, "too_large", "The file is too large once its secrets are masked. Send a smaller part of it.")
 	}
 	attachmentID := newID()
-	if err := a.store.PutFile(r.Context(), id, attachmentID, data); err != nil {
+	// From here on, finish even if the client disconnects. Stopping halfway could leave a file that no
+	// message points to, or a message whose file has been cleaned up.
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), time.Minute)
+	defer cancel()
+	if err := a.store.PutFile(ctx, id, attachmentID, data); err != nil {
 		return err
 	}
-	sess, err := a.appendMessage(r.Context(), id, func(s *Session) (Message, error) {
+	sess, err := a.appendMessage(ctx, id, func(s *Session) (Message, error) {
 		if err := a.requireCapacity(*s); err != nil {
 			return Message{}, err
 		}
@@ -680,7 +734,9 @@ func (a *App) postAttachment(w http.ResponseWriter, r *http.Request, id string, 
 		}, nil
 	})
 	if err != nil {
-		_ = a.store.DeleteFile(r.Context(), id, attachmentID)
+		cleanup, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 10*time.Second)
+		defer cancel()
+		_ = a.store.DeleteFile(cleanup, id, attachmentID)
 		return err
 	}
 	writeJSON(w, http.StatusCreated, map[string]any{"seq": sess.LastSeq, "attachmentId": attachmentID})
@@ -826,11 +882,11 @@ func (a *App) route(w http.ResponseWriter, r *http.Request) error {
 			case r.Method == http.MethodPost && parts[2] == "close":
 				return a.closeSession(w, r, id)
 			case r.Method == http.MethodGet && parts[2] == "messages":
-				return a.getMessages(w, r, id, r.URL.Query())
+				return a.getMessages(w, r, id, parseQuery(r.URL.RawQuery))
 			case r.Method == http.MethodPost && parts[2] == "messages":
 				return a.postMessage(w, r, id)
 			case r.Method == http.MethodPost && parts[2] == "attachments":
-				return a.postAttachment(w, r, id, r.URL.Query())
+				return a.postAttachment(w, r, id, parseQuery(r.URL.RawQuery))
 			}
 		case 4:
 			if r.Method == http.MethodGet && parts[2] == "attachments" && reHex16.MatchString(parts[3]) {

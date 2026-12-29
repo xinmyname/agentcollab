@@ -49,6 +49,13 @@ func TestRedactSecrets(t *testing.T) {
 		{"URL password containing / and @", "postgres://u:p@ss/w0rd@db.example.com/x", "w0rd"},
 		{"quoted YAML value", `password: "hunter2x"`, "hunter2x"},
 		{"single-quoted value", "api_key: 'secret123'", "secret123"},
+		{"doubled bearer", "sent Bearer Bearer abcdefghijklmnop1234", "abcdefghijklmnop1234"},
+		{"basic then bearer", "sent Basic Bearer abcdefghijklmnop1234", "abcdefghijklmnop1234"},
+		{"JSON with a non-breaking space", "\"password\":\u00a0\"hunter2\"", "hunter2"},
+		{"JSON with a space before the colon", "\"password\"\u202f:\u2003\"hunter2\"", "hunter2"},
+		{"assignment with a non-breaking space", "password\u00a0=\u00a0hunter2", "hunter2"},
+		{"YAML with a non-breaking space", "password:\u00a0hunter2x", "hunter2x"},
+		{"URL after a non-breaking space", "https://a.test/?a=1\u00a0https://b.test/?token=s3cr3t", "s3cr3t"},
 		{"lowercase bearer", "bearer abcdefghijklmnopqrstuvwxyz", "abcdefghijklmnopqrstuvwxyz"},
 		{"quoted value with spaces", `DB_PASSWORD="my secret pass"`, "secret pass"},
 		{"value with an escaped quote", `{"password": "abc\"def"}`, "def"},
@@ -197,6 +204,47 @@ func TestMasksHARURLsAndMalformedHAR(t *testing.T) {
 	}
 }
 
+func TestUnicodeSpacesEndValues(t *testing.T) {
+	for r := rune(0); r < 0x10000; r++ {
+		// JavaScript's \s, less U+FEFF, which is removed before masking.
+		space := (r >= 9 && r <= 13) || r == ' ' || r == 0xA0 || r == 0x1680 || (r >= 0x2000 && r <= 0x200A) ||
+			r == 0x2028 || r == 0x2029 || r == 0x202F || r == 0x205F || r == 0x3000
+		if r != 0xFEFF && startsWithSpace(string(r)) != space {
+			t.Errorf("startsWithSpace(%U) = %v", r, !space)
+		}
+		if !space {
+			continue
+		}
+		s := string(r)
+		for in, want := range map[string]string{
+			"password=hunter2" + s + "end":               "password=[REDACTED]" + s + "end",
+			"db://u:hunter2@h" + s + "me@x.test":         "db://u:[REDACTED]@h" + s + "me@x.test",
+			"http://localhost:3000" + s + "me@x":         "http://localhost:3000" + s + "me@x",
+			"\"password\"" + s + ":" + s + "\"hunter2\"": "\"password\"" + s + ":" + s + "\"[REDACTED]\"",
+		} {
+			if got := redactText(in); got != want {
+				t.Errorf("%U: got %q, want %q", r, got, want)
+			}
+		}
+	}
+}
+
+func TestKeepsTextAfterHAR(t *testing.T) {
+	const har = `{"log":{"entries":[]}}`
+	for _, tail := range []string{"\nError: boom password=hunter2", "\n{\"a\":1}", "}", "]"} {
+		out, err := redactFile([]byte(har + tail))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if want := har + strings.ReplaceAll(tail, "hunter2", "[REDACTED]"); string(out) != want {
+			t.Errorf("got %q, want %q", out, want)
+		}
+	}
+	if out, _ := redactFile([]byte(har + " \r\n")); string(out) != har {
+		t.Errorf("trailing space: got %q", out)
+	}
+}
+
 func TestRedactsOtherEncodings(t *testing.T) {
 	before := "caf\u00e9 password=hunter2 end\r\n"
 	after := "caf\u00e9 password=[REDACTED] end\r\n"
@@ -232,7 +280,7 @@ func TestRedactsOtherEncodings(t *testing.T) {
 func TestStaysFastOnMegabytes(t *testing.T) {
 	units := []string{
 		"a", "-eyJaaaaaaaa", "password:", "password:1", "password: ", "token:password=x;",
-		"token=&", "pwd=1 ", `pwd="\`, "eyJaaaaaaaa.", "Bearer ", "?a=", "token\"\n",
+		"token=&", "pwd=1 ", `pwd="\`, "eyJaaaaaaaa.", "Bearer ", "Bearer Basic ", "Bearer aaaaaaaa ", "\u00a0", "password\u00a0", "?a=", "token\"\n",
 		"\u200b", "\U000e0041", `password="`, `password=\"`, "a://b:", "a://", "?a",
 		"Cookie", "token ", "-----BEGIN ", "0123456789abcdef-", `"`, `\`, " ",
 	}

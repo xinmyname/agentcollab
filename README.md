@@ -96,8 +96,9 @@ busy all month would cost around $70.
 ### If the relay stops responding: check memory first
 
 Instances have 512 MB to keep costs down, and the Functions host uses about 400 MB of that before it
-handles anything. In live testing, single 5 MB uploads were fine, but five crafted HAR files at once
-stalled the relay. **Symptoms:** requests time out or return 502 or 503, usually just after large uploads.
+handles anything. In live testing of the earlier Node version, single 5 MB uploads were fine, but five
+crafted HAR files at once stalled the relay. The Go version masks one file at a time and limits its own
+memory. Measured on a Mac, not yet in Azure, five such files at once peak at about 120 MB. **Symptoms:** requests time out or return 502 or 503, usually just after large uploads.
 
 - **Right away:** wait a few minutes, as it can recover by itself. If it doesn't, `scripts/deploy.sh`
   brought it back in testing. Send large files one at a time, or trim them.

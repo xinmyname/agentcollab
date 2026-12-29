@@ -12,11 +12,12 @@ go vet ./...
 go test ./...
 
 rm -rf relay/dist
-mkdir -p relay/dist/relay relay/dist/purge
+mkdir -p relay/dist/relay relay/dist/root relay/dist/purge
 CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -o relay/dist/handler ./relay
 chmod +x relay/dist/handler
 cp relay/host.json relay/dist/host.json
 cp relay/functions/relay/function.json relay/dist/relay/function.json
+cp relay/functions/root/function.json relay/dist/root/function.json
 cp relay/functions/purge/function.json relay/dist/purge/function.json
 
 (cd relay/dist && zip -qr "$work/app.zip" .)

@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/url"
 	"regexp"
 	"strings"
@@ -21,14 +22,21 @@ const redactionMask = "[REDACTED]"
 // ErrTooComplex is returned when a HAR file cannot be parsed within the available memory.
 var ErrTooComplex = errors.New("HAR file is too complex to process")
 
+// Go's \s matches only ASCII, but text copied from web pages is full of non-breaking and other Unicode
+// spaces. These class bodies cover the same characters as JavaScript's \s, all lines or one line.
+const (
+	lineSpaces = ` \t\x{A0}\x{1680}\x{2000}-\x{200A}\x{202F}\x{205F}\x{3000}\x{FEFF}`
+	allSpaces  = lineSpaces + `\n\v\f\r\x{2028}\x{2029}`
+)
+
 var (
 	reSensitiveHeader = regexp.MustCompile(`(?i)^(authorization|proxy-authorization|cookie|set-cookie|x-api-key|api-key|x-functions-key|x-auth-token|x-csrf-token|x-xsrf-token)$`)
 	reSensitiveName   = regexp.MustCompile(`(?i)(?:password|passwd|pwd|passphrase|secret|(?:api|access|account|private|admin|secret)[_-]?key|token)\]?$|^(?:sig|code)$`)
 
 	rePrivateKey = regexp.MustCompile(`(?s)-----BEGIN [A-Z ]*PRIVATE KEY-----.*?(?:-----END [A-Z ]*PRIVATE KEY-----|$)`)
 	reHeaderLine = regexp.MustCompile(`(?i)((?:^|[\r\n'"<>*])[ \t]*(?:proxy-)?(?:authorization|cookie|set-cookie|x-api-key|api-key|x-functions-key|x-auth-token)[ \t]*:[ \t]*)[^\r\n'"]+`)
-	reURLParam   = regexp.MustCompile(`([?&#;])([^=?&#;\s"']{1,100})=([^&#\s"']+)`)
-	reAssignKey  = regexp.MustCompile(`(?i)(password|passwd|pwd|passphrase|secret|(?:api|access|account|private|admin|secret)[_-]?key|token)(?:\\*["']\s*([:=])\s*|[ \t]*([:=])[ \t]*)`)
+	reURLParam   = regexp.MustCompile(`([?&#;])([^=?&#;"'` + allSpaces + `]{1,100})=([^&#"'` + allSpaces + `]+)`)
+	reAssignKey  = regexp.MustCompile(`(?i)(password|passwd|pwd|passphrase|secret|(?:api|access|account|private|admin|secret)[_-]?key|token)(?:\\*["'][` + allSpaces + `]*([:=])[` + allSpaces + `]*|[` + lineSpaces + `]*([:=])[` + lineSpaces + `]*)`)
 	reHarStart   = regexp.MustCompile(`^\s*\{\s*"log"\s*:`)
 )
 
@@ -151,8 +159,20 @@ func isSchemeChar(c byte) bool {
 	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '+' || c == '.' || c == '-'
 }
 
-func isWhitespace(c byte) bool {
-	return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f' || c == '\v'
+// startsWithSpace reports whether s begins with one of the characters in allSpaces.
+func startsWithSpace(s string) bool {
+	if s == "" {
+		return false
+	}
+	if c := s[0]; c < utf8.RuneSelf {
+		return c == ' ' || (c >= '\t' && c <= '\r')
+	}
+	r, _ := utf8.DecodeRuneInString(s)
+	switch r {
+	case 0xA0, 0x1680, 0x2028, 0x2029, 0x202F, 0x205F, 0x3000, 0xFEFF:
+		return true
+	}
+	return r >= 0x2000 && r <= 0x200A
 }
 
 // redactJWTs masks (?<![\w-])eyJ[\w-]{8,}\.[\w-]{8,}\.[\w-]* in linear time.
@@ -294,7 +314,8 @@ func redactBearer(text string) string {
 			j++
 		}
 		if j-tokStart < 16 {
-			i = j - 1
+			// Too short to be a token, but it may itself be a scheme word, as in "Bearer Bearer x".
+			i = tokStart - 1
 			continue
 		}
 		if b.Len() == 0 {
@@ -438,7 +459,7 @@ func startsWithPort(s string) bool {
 		return true
 	}
 	c := s[i]
-	return c == '/' || c == '?' || c == '#' || isWhitespace(c) || c == '"' || c == '\''
+	return c == '/' || c == '?' || c == '#' || startsWithSpace(s[i:]) || c == '"' || c == '\''
 }
 
 // redactURLCredentials masks user:password@host. The password may itself contain "/" or "@",
@@ -467,7 +488,7 @@ func redactURLCredentials(text string) string {
 		colon := sep + 3
 		for colon < len(text) {
 			c := text[colon]
-			if c == ':' || c == '/' || c == '@' || c == '"' || c == '\'' || isWhitespace(c) {
+			if c == ':' || c == '/' || c == '@' || c == '"' || c == '\'' || startsWithSpace(text[colon:]) {
 				break
 			}
 			colon++
@@ -481,7 +502,7 @@ func redactURLCredentials(text string) string {
 			break
 		}
 		c0 := text[matchEnd]
-		if isWhitespace(c0) || c0 == '"' || c0 == '\'' {
+		if startsWithSpace(text[matchEnd:]) || c0 == '"' || c0 == '\'' {
 			pos = matchEnd
 			continue
 		}
@@ -493,7 +514,7 @@ func redactURLCredentials(text string) string {
 		restEnd := matchEnd
 		for restEnd < len(text) {
 			c := text[restEnd]
-			if isWhitespace(c) || c == '"' || c == '\'' {
+			if startsWithSpace(text[restEnd:]) || c == '"' || c == '\'' {
 				break
 			}
 			restEnd++
@@ -576,13 +597,10 @@ func closingQuote(text string, start int, quote byte, depth int) int {
 	return len(text)
 }
 
-func isSeparator(c byte) bool {
-	return isWhitespace(c) || c == '"' || c == '\'' || c == ',' || c == ';'
-}
-
 func nextSeparator(text string, start int) int {
 	for i := start; i < len(text); i++ {
-		if isSeparator(text[i]) {
+		c := text[i]
+		if startsWithSpace(text[i:]) || c == '"' || c == '\'' || c == ',' || c == ';' {
 			return i
 		}
 	}
@@ -652,7 +670,7 @@ func redactAssignments(text string) string {
 		} else if delim == '=' {
 			for to < len(text) {
 				c := text[to]
-				if isWhitespace(c) || c == '"' || c == '\'' || c == '&' || c == ';' || c == ',' {
+				if startsWithSpace(text[to:]) || c == '"' || c == '\'' || c == '&' || c == ';' || c == ',' {
 					break
 				}
 				to++
@@ -730,9 +748,16 @@ func redactHar(value any, parentKey string) any {
 		return v
 	case map[string]any:
 		// Clean the property names first, so that they cannot be disguised from the checks below.
-		entry := make(map[string]any, len(v))
-		for k, val := range v {
-			entry[stripInvisible(k)] = val
+		// In place too, unless a name needs cleaning.
+		entry := v
+		for k := range v {
+			if stripInvisible(k) != k {
+				entry = make(map[string]any, len(v))
+				for k, val := range v {
+					entry[stripInvisible(k)] = val
+				}
+				break
+			}
 		}
 		var name string
 		hasName := false
@@ -806,9 +831,8 @@ func redactDocument(text string) (string, error) {
 		dec.UseNumber()
 		var parsed any
 		if err := dec.Decode(&parsed); err == nil {
-			// Ensure no trailing garbage after the root JSON value.
-			var extra any
-			if dec.Decode(&extra) != nil {
+			// Only the end of the input may follow. Anything else would be lost, so then use the plain-text rules.
+			if _, err := dec.Token(); errors.Is(err, io.EOF) {
 				if encoded, err := marshalCompactJSON(redactHar(parsed, "")); err == nil {
 					return bom + encoded, nil
 				}
