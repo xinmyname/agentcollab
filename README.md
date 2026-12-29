@@ -21,10 +21,10 @@ your agent ── agentcollab CLI ──► relay (Azure Functions) ◄── cu
 
 ## Set up
 
-Needs Node 24+, Terraform, and the Azure CLI signed in with `az login`.
+Needs Go 1.24+, Terraform, and the Azure CLI signed in with `az login`.
 
 ```sh
-npm install -g ./cli        # links the agentcollab command to this folder
+go install ./cli/agentcollab        # installs the agentcollab command to your Go bin directory
 agentcollab init --url https://example.invalid                                  # provisional address
 cp infra/terraform.tfvars.example infra/terraform.tfvars   # fill in both values
 terraform -chdir=infra init
@@ -43,15 +43,18 @@ backend if more than one person deploys.
 ## Develop
 
 ```sh
-npm --prefix relay ci
-npm --prefix relay test     # starts its own storage emulator
+go vet ./...
+go test ./...               # starts its own Azurite storage emulator
 scripts/dev.sh              # local relay on port 7071; also needs Azure Functions Core Tools
 ```
 
+Running tests and `scripts/dev.sh` locally requires [Azurite](https://github.com/Azure/Azurite) on
+`PATH` (or `npx` to run it on demand).
+
 | Folder | Contents |
 |---|---|
-| `relay/` | The Azure Functions app |
-| `cli/` | The developer's command |
+| `relay/` | The Azure Functions custom handler app (Go) |
+| `cli/` | The developer's command (Go, standard library only) |
 | `instructions/` | What each agent is told. `guest.md` is served by the relay |
 | `infra/` | Terraform |
 

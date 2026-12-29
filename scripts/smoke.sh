@@ -4,8 +4,9 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 work=$(mktemp -d)
-cli() { node cli/agentcollab.ts "$@"; }
-field() { node -p "const d = JSON.parse(require('fs').readFileSync(0)); $1"; }
+go build -o "$work/agentcollab" ./cli/agentcollab
+cli() { "$work/agentcollab" "$@"; }
+field() { sed -n "s/.*\"$1\"[[:space:]]*:[[:space:]]*\"\([^\"]*\)\".*/\1/p"; }
 check() { if [[ "$2" == *"$3"* ]]; then echo "ok    $1"; else echo "FAIL  $1: expected '$3' in: $2"; exit 1; fi; }
 status() { curl -sS -o /dev/null -w '%{http_code}' "$@"; }
 
@@ -18,7 +19,7 @@ url=${instructions%/instructions}
 
 check "instructions carry the relay address" "$(curl -sS "$instructions")" "$url/join"
 joined=$(curl -sS -X POST "$url/join" --data-raw "$code")
-token=$(field d.token <<<"$joined")
+token=$(field token <<<"$joined")
 auth="Authorization: Bearer $token"
 api="$url/sessions/$session"
 check "code works only once" "$(status -X POST "$url/join" --data-raw "$code")" 403
@@ -39,7 +40,7 @@ cli send "$session" "Any console errors?" >/dev/null
 check "guest receives the reply" "$(curl -sS "$api/messages?after=2&wait=25" -H "$auth")" "Any console errors?"
 
 head -c 3000000 /dev/urandom >"$work/shot.png"
-file=$(curl -sS -X POST "$api/attachments?name=shot.png" -H "$auth" --data-binary @"$work/shot.png" | field d.attachmentId)
+file=$(curl -sS -X POST "$api/attachments?name=shot.png" -H "$auth" --data-binary @"$work/shot.png" | field attachmentId)
 cli download "$session" "$file" --out "$work/copy.png" >/dev/null
 cmp "$work/shot.png" "$work/copy.png" && echo "ok    3 MB attachment arrives intact"
 head -c 5300000 /dev/zero >"$work/big"

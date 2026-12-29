@@ -131,8 +131,8 @@ resource "azurerm_function_app_flex_consumption" "main" {
   location            = azurerm_resource_group.main.location
   service_plan_id     = azurerm_service_plan.main.id
 
-  runtime_name           = "node"
-  runtime_version        = "24"
+  runtime_name           = "custom"
+  runtime_version        = "1.0"
   instance_memory_in_mb  = var.instance_memory_in_mb
   maximum_instance_count = var.maximum_instance_count
   # Requests mostly sit waiting for messages, so one instance can hold many.
