@@ -131,8 +131,9 @@ resource "azurerm_function_app_flex_consumption" "main" {
   location            = azurerm_resource_group.main.location
   service_plan_id     = azurerm_service_plan.main.id
 
-  runtime_name           = "node"
-  runtime_version        = "24"
+  # The relay is a Rust program that the Functions host starts and passes requests on to.
+  runtime_name           = "custom"
+  runtime_version        = "1.0" # The only version of the custom runtime. It says nothing about Rust.
   instance_memory_in_mb  = var.instance_memory_in_mb
   maximum_instance_count = var.maximum_instance_count
   # Requests mostly sit waiting for messages, so one instance can hold many.
@@ -172,6 +173,10 @@ resource "azurerm_function_app_flex_consumption" "main" {
 
     APPLICATIONINSIGHTS_AUTHENTICATION_STRING = "ClientId=${azurerm_user_assigned_identity.main.client_id};Authorization=AAD"
     FUNCTIONS_REQUEST_BODY_SIZE_LIMIT         = "6291456" # 6 MiB, just above the attachment limit
+
+    # Has the host pass on the client address that Azure's front end reports. Otherwise the relay sees every
+    # request as coming from the front end, and its limit on join attempts applies to all clients together.
+    ASPNETCORE_FORWARDEDHEADERS_ENABLED = "true"
   }
 
   tags       = local.tags

@@ -21,10 +21,12 @@ your agent ── agentcollab CLI ──► relay (Azure Functions) ◄── cu
 
 ## Set up
 
-Needs Node 24+, Terraform, and the Azure CLI signed in with `az login`.
+Needs [Rust](https://rustup.rs) 1.90+, Zig and `cargo install --locked cargo-zigbuild` (to build for Linux from
+any computer), Node (only for the storage emulator that the tests use), Terraform, and the Azure CLI signed in
+with `az login`.
 
 ```sh
-npm install -g ./cli        # links the agentcollab command to this folder
+cargo install --locked --path cli   # installs the agentcollab command. Repeat after changing cli/ or instructions/
 agentcollab init --url https://example.invalid                                  # provisional address
 cp infra/terraform.tfvars.example infra/terraform.tfvars   # fill in both values
 terraform -chdir=infra init
@@ -43,17 +45,23 @@ backend if more than one person deploys.
 ## Develop
 
 ```sh
-npm --prefix relay ci
-npm --prefix relay test     # starts its own storage emulator
+scripts/test.sh             # starts its own storage emulator
 scripts/dev.sh              # local relay on port 7071; also needs Azure Functions Core Tools
 ```
 
 | Folder | Contents |
 |---|---|
-| `relay/` | The Azure Functions app |
+| `relay/` | The Azure Functions app: a [custom handler](https://learn.microsoft.com/azure/azure-functions/functions-custom-handlers) in Rust |
 | `cli/` | The developer's command |
 | `instructions/` | What each agent is told. `guest.md` is served by the relay |
 | `infra/` | Terraform |
+
+### Moving from the Node version
+
+The Rust relay uses the same storage layout and API, so sessions, the admin key and guests' tokens carry over.
+Run `terraform -chdir=infra apply`, which switches the app's runtime, and then `scripts/deploy.sh` straight away:
+the relay is down in between. If the old command was installed with npm, remove it with
+`npm uninstall -g agentcollab`.
 
 ## Security
 
@@ -92,15 +100,16 @@ busy all month would cost around $70.
 
 ### If the relay stops responding: check memory first
 
-Instances have 512 MB to keep costs down, and the Functions host uses about 400 MB of that before it
-handles anything. In live testing, single 5 MB uploads were fine, but five crafted HAR files at once
-stalled the relay. **Symptoms:** requests time out or return 502 or 503, usually just after large uploads.
+Instances have 512 MB to keep costs down, and the Functions host uses most of that before it handles
+anything. In live testing of the earlier Node version, single 5 MB uploads were fine, but five crafted HAR
+files at once stalled the relay. The Rust version needs far less memory of its own, but has not been through
+the same test in Azure. **Symptoms:** requests time out or return 502 or 503, usually just after large uploads.
 
 - **Right away:** wait a few minutes, as it can recover by itself. If it doesn't, `scripts/deploy.sh`
   brought it back in testing. Send large files one at a time, or trim them.
 - **If it keeps happening:** set `instance_memory_in_mb = 2048` in `infra/terraform.tfvars` and run
-  `terraform -chdir=infra apply`. At that size the relay
-  handled the same uploads correctly. It costs about $0.19 per
+  `terraform -chdir=infra apply`. At that size the Node
+  version handled the same uploads correctly. It costs about $0.19 per
   active hour after roughly 14 free hours a month, or around $270 for two instances busy all month.
 
 ## License

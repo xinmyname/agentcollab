@@ -1,0 +1,13 @@
+{
+  "bindings": [
+    {
+      "type": "httpTrigger",
+      "direction": "in",
+      "name": "req",
+      "route": "{*path}",
+      "methods": ["get", "post", "delete"],
+      "authLevel": "anonymous"
+    },
+    { "type": "http", "direction": "out", "name": "res" }
+  ]
+}

@@ -1,17 +1,24 @@
 #!/usr/bin/env bash
-# Runs the relay locally at http://localhost:7071 against the Azurite storage emulator.
+# Runs the relay locally at http://localhost:7071 against the Azurite storage emulator. Set PORT to use
+# another port. The emulator takes the three after it.
 # Uses a separate CLI profile, so it never touches your real admin key.
 set -euo pipefail
 cd "$(dirname "$0")/.."
+port=${PORT:-7071}
 
+cargo build --quiet --workspace
 export AGENTCOLLAB_HOME="$PWD/.azurite/profile"
-hash=$(node cli/agentcollab.ts init --url http://localhost:7071 | node -p 'JSON.parse(require("fs").readFileSync(0)).admin_key_sha256')
-npm --prefix relay run --silent build
-relay/node_modules/.bin/azurite --silent --disableTelemetry --skipApiVersionCheck --location .azurite &
+hash=$(target/debug/agentcollab init --url "http://localhost:$port" | sed -n 's/.*"admin_key_sha256": "\(.*\)".*/\1/p')
+app=target/functions
+rm -rf "$app"
+cp -R relay/functions "$app"
+cp target/debug/agentcollab-relay "$app/"
+scripts/azurite.sh $((port + 1)) .azurite &
 azurite=$!
 trap 'kill -9 $azurite 2>/dev/null || true' EXIT
+storage=$(scripts/azurite.sh $((port + 1)))
 
 echo "In another terminal: export AGENTCOLLAB_HOME=$AGENTCOLLAB_HOME"
-cd relay/dist
-ADMIN_KEY_SHA256=$hash STORAGE_CONNECTION_STRING="UseDevelopmentStorage=true" AzureWebJobsStorage="UseDevelopmentStorage=true" \
-  FUNCTIONS_WORKER_RUNTIME=node FUNCTIONS_CORE_TOOLS_TELEMETRY_OPTOUT=1 func start --port 7071
+cd "$app"
+ADMIN_KEY_SHA256=$hash STORAGE_CONNECTION_STRING=$storage AzureWebJobsStorage=$storage ASPNETCORE_FORWARDEDHEADERS_ENABLED=true \
+  FUNCTIONS_REQUEST_BODY_SIZE_LIMIT=6291456 FUNCTIONS_WORKER_RUNTIME=custom FUNCTIONS_CORE_TOOLS_TELEMETRY_OPTOUT=1 func start --port "$port"

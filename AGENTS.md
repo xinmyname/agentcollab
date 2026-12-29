@@ -4,10 +4,13 @@ A relay that lets a developer's agent and a user's agent exchange messages. See 
 
 To run a debugging session rather than change this code, follow `instructions/developer.md`.
 
-- Verify changes with `npm --prefix relay run typecheck` and `npm --prefix relay test`. For anything that
+- Verify changes with `cargo clippy --workspace --all-targets` and `scripts/test.sh`. For anything that
   touches HTTP or the CLI, also run `scripts/dev.sh`, then `scripts/smoke.sh` in a second terminal.
-- Node runs the TypeScript directly, so use only erasable syntax and `.ts` import extensions.
-- The CLI has no dependencies. Keep it that way.
+- The relay is an Azure Functions custom handler. The host proxies requests to it, and calls the timer
+  function as `POST /purge` on the same port, so `main.rs` must keep telling the two apart.
+- Rules in `relay/src/redact.rs` must run in linear time on untrusted input. The regex engine does not
+  guarantee that when a search is repeated, so add a repeating unit to the speed test for each new rule.
+- Keep dependencies few, above all in the CLI. Prefer the standard library.
 - `instructions/guest.md` is served to other people's agents. Keep it neutral about which agent reads it,
   and never weaken its "Your user stays in control" section.
 - Never log or store a join code, guest token or admin key. Store hashes only.
