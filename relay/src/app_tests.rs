@@ -7,7 +7,7 @@ use axum::{body::Bytes, http::Request};
 use futures_util::{FutureExt, future::join_all, stream};
 use std::sync::{
     Arc, Mutex as StdMutex, OnceLock,
-    atomic::{AtomicI64, AtomicUsize, Ordering::SeqCst},
+    atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering::SeqCst},
 };
 
 const ADMIN: &str = "test-admin-key";
@@ -601,4 +601,69 @@ async fn long_conversations_are_read_and_deleted_in_full() {
     assert_eq!(r.call("DELETE", &format!("/sessions/{id}"), ADMIN, "").await.status, 200);
     assert!(r.app.store.messages(&id, 0).await.unwrap().is_empty());
     assert_eq!(r.post("/join", NO_TOKEN, code).await.status, 403);
+}
+
+#[tokio::test]
+async fn a_lost_storage_reply_does_not_burn_a_join_code_or_duplicate_a_message() {
+    let r = relay();
+    let drop_once = |target: &'static str| {
+        let dropped = Arc::new(AtomicBool::new(false));
+        r.hook(move |point| {
+            let lost = matches!(&point, Point::AfterReply(path) if path == target) && !dropped.swap(true, SeqCst);
+            async move { if lost { Err(StoreError::Other("reply lost".into())) } else { Ok(()) } }
+        });
+    };
+
+    // Session creation survives a lost reply.
+    drop_once("relay");
+    let created = r.post("/sessions", ADMIN, "Checkout hangs").await;
+    assert_eq!(created.status, 201);
+    let (id, code) = (created.text("id").to_owned(), created.text("joinCode").to_owned());
+
+    // Joining survives a lost transaction reply and returns a working token.
+    drop_once("$batch");
+    let joined = r.post("/join", NO_TOKEN, code).await;
+    assert_eq!(joined.status, 200);
+    let guest = joined.text("token").to_owned();
+    assert_eq!(r.get(&format!("/sessions/{id}"), &guest).await.status, 200);
+
+    // Posting a message survives a lost transaction reply without duplicating it or exposing writeId.
+    let path = format!("/sessions/{id}/messages");
+    drop_once("$batch");
+    let sent = r.post(&path, &guest, "hello once").await;
+    assert_eq!((sent.status, &sent.body["seq"]), (201, &json!(2)));
+    let all = r.get(&format!("{path}?all=true"), ADMIN).await;
+    assert_eq!(all.messages("text"), ["The guest agent joined.", "hello once"]);
+    assert!(all.body["messages"].as_array().unwrap().iter().all(|m| m.get("writeId").is_none()));
+
+    // Posting an attachment survives a lost transaction reply without duplicating it or deleting the file.
+    drop_once("$batch");
+    let attached = r.post(&format!("/sessions/{id}/attachments?name=a.txt"), &guest, "data").await;
+    assert_eq!((attached.status, &attached.body["seq"]), (201, &json!(3)));
+    assert_eq!(r.get(&format!("/sessions/{id}/attachments/{}", attached.text("attachmentId")), ADMIN).await.raw, b"data");
+    assert_eq!(r.get(&format!("{path}?all=true"), ADMIN).await.messages("text").len(), 3);
+}
+
+#[tokio::test]
+async fn an_attachment_with_an_uncertain_commit_keeps_its_file() {
+    let r = relay();
+    let (id, guest) = r.joined().await;
+    let stored = Arc::new(OnceLock::new());
+    r.hook({
+        let stored = stored.clone();
+        move |point| {
+            let lost = match point {
+                Point::AfterPutFile(file) => {
+                    _ = stored.set(file);
+                    false
+                }
+                Point::AfterReply(path) if path == "$batch" => true,
+                _ => false,
+            };
+            async move { if lost { Err(StoreError::Other("reply lost".into())) } else { Ok(()) } }
+        }
+    });
+    assert_eq!(r.post(&format!("/sessions/{id}/attachments?name=a.txt"), &guest, "keep").await.status, 500);
+    // The transaction actually landed before its replies were lost, so the file must still be there.
+    assert_eq!(r.app.store.get_file(&id, stored.get().unwrap()).await.unwrap(), Some(b"keep".to_vec()));
 }

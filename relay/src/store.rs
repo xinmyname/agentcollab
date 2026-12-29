@@ -187,6 +187,7 @@ pub enum Point {
     BeforePutFile,
     AfterPutFile(String),
     BeforeDelete(String),
+    AfterReply(String),
 }
 #[cfg(test)]
 pub type Hook = std::sync::Arc<dyn Fn(Point) -> futures_util::future::BoxFuture<'static, Result<()>> + Send + Sync>;
@@ -281,6 +282,8 @@ impl Store {
         let (status, headers) = (response.status(), response.headers().clone());
         let reply = Reply { headers, body: response.bytes().await?.into() };
         if status.is_success() {
+            #[cfg(test)]
+            self.at(Point::AfterReply(path.into())).await?;
             return Ok(reply);
         }
         let resource = path.split('?').next().unwrap_or_default();
@@ -290,28 +293,32 @@ impl Store {
 
     /// Gets a token from the endpoint that Azure Functions gives the app, and keeps it until it is nearly due.
     async fn token(&self, cached: &Mutex<Option<Token>>) -> Result<String> {
+        let mut cached = cached.lock().await;
+        if let Some(token) = cached.as_ref().filter(|t| t.expires_at - 300 > Utc::now().timestamp()) {
+            return Ok(token.value.clone());
+        }
+        let setting = |name: &str| env::var(name).map_err(|_| StoreError::Other(format!("no managed identity: {name} is not set")));
+        let token = self.fetch_token(&setting("IDENTITY_ENDPOINT")?, &setting("IDENTITY_HEADER")?, &setting("AZURE_CLIENT_ID")?).await?;
+        let value = token.value.clone();
+        *cached = Some(token);
+        Ok(value)
+    }
+
+    async fn fetch_token(&self, endpoint: &str, header: &str, client_id: &str) -> Result<Token> {
         #[derive(Deserialize)]
         struct Answer {
             access_token: String,
             /// Unix time, as a string or a number.
             expires_on: Value,
         }
-        let mut cached = cached.lock().await;
-        if let Some(token) = cached.as_ref().filter(|t| t.expires_at - 300 > Utc::now().timestamp()) {
-            return Ok(token.value.clone());
-        }
-        let setting = |name: &str| env::var(name).map_err(|_| StoreError::Other(format!("no managed identity: {name} is not set")));
-        let query =
-            encode_query([("api-version", "2019-08-01"), ("resource", "https://storage.azure.com/"), ("client_id", &setting("AZURE_CLIENT_ID")?)]);
-        let endpoint = setting("IDENTITY_ENDPOINT")?;
-        let response = self.client.get(format!("{endpoint}?{query}")).header("x-identity-header", setting("IDENTITY_HEADER")?).send().await?;
+        let query = encode_query([("api-version", "2019-08-01"), ("resource", "https://storage.azure.com/"), ("client_id", client_id)]);
+        let response = self.client.get(format!("{endpoint}?{query}")).header("x-identity-header", header).send().await?;
         if response.status() != StatusCode::OK {
-            return Err(StoreError::Status(response.status().as_u16(), "the managed identity token".into()));
+            return Err(StoreError::Other(format!("the managed identity endpoint returned {}", response.status().as_u16())));
         }
         let answer: Answer = serde_json::from_slice(&response.bytes().await?)?;
         let expires_at = answer.expires_on.as_i64().or_else(|| answer.expires_on.as_str()?.parse().ok()).unwrap_or(0);
-        *cached = Some(Token { value: answer.access_token.clone(), expires_at });
-        Ok(answer.access_token)
+        Ok(Token { value: answer.access_token, expires_at })
     }
 
     /// Runs all the operations or none of them. They must share a partition, and number at most 100.
@@ -383,12 +390,27 @@ impl Store {
             .copied()
     }
 
+    async fn row(&self, id: &str, row_key: &str) -> Result<Option<Value>> {
+        match self.send(Method::GET, &self.tables, &row_path(id, row_key), &[], vec![]).await {
+            Err(e) if e.is(&[404]) => Ok(None),
+            reply => Ok(Some(serde_json::from_slice(&reply?.body)?)),
+        }
+    }
+
     // --- Operations ------------------------------------------------------------
 
     pub async fn create(&self, session: &Session) -> Result<()> {
         self.init().await?;
         let row = session_row(session)?.to_string().into_bytes();
-        self.send(Method::POST, &self.tables, TABLE, &[JSON, ("prefer", "return-no-content")], row).await.map(drop)
+        match self.send(Method::POST, &self.tables, TABLE, &[JSON, ("prefer", "return-no-content")], row).await {
+            Ok(_) => Ok(()),
+            // A lost reply leaves the row in place; a retry then gets 409.
+            Err(e) if e.is(&[409]) => match self.get(&session.id).await? {
+                Some(stored) if stored.session.join_hash == session.join_hash => Ok(()),
+                _ => Err(e),
+            },
+            Err(e) => Err(e),
+        }
     }
 
     pub async fn get(&self, id: &str) -> Result<Option<Versioned>> {
@@ -404,9 +426,11 @@ impl Store {
     /// Atomically writes the session and its new message, if the session is still at `etag`.
     pub async fn commit(&self, session: &Session, etag: &str, message: &Message) -> Result<()> {
         let key = message_key(message.seq);
+        let write_id = new_id();
         let mut row = serde_json::to_value(message)?;
         row["PartitionKey"] = session.id.as_str().into();
-        row["RowKey"] = key.into();
+        row["RowKey"] = key.as_str().into();
+        row["writeId"] = write_id.as_str().into();
         let result = self
             .transaction(&[
                 (Method::PUT, row_path(&session.id, META), Some(etag), Some(session_row(session)?)),
@@ -414,7 +438,11 @@ impl Store {
             ])
             .await;
         match result {
-            Err(e) if e.is(&[404, 409, 412]) => Err(StoreError::Conflict),
+            // A lost reply leaves the transaction applied; the retry then gets 409 or 412.
+            Err(e) if e.is(&[404, 409, 412]) => match self.row(&session.id, &key).await? {
+                Some(stored) if stored["writeId"].as_str() == Some(&write_id) => Ok(()),
+                _ => Err(StoreError::Conflict),
+            },
             result => result,
         }
     }
@@ -543,4 +571,43 @@ fn account_signature(account: &str, key: &str) -> std::result::Result<String, St
     let signature = hmac::sign(&hmac::Key::new(hmac::HMAC_SHA256, &key), to_sign.as_bytes());
     let signature = BASE64_STANDARD.encode(signature);
     Ok(encode_query([("sv", API_VERSION), ("ss", services), ("srt", types), ("sp", permissions), ("se", &expiry), ("sig", &signature)]))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{
+        io::{BufRead, BufReader, Write},
+        net::TcpListener,
+        thread,
+    };
+
+    #[tokio::test]
+    async fn identity_token_404_is_not_treated_as_missing_storage_data() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        thread::spawn(move || {
+            if let Ok((stream, _)) = listener.accept() {
+                let mut reader = BufReader::new(stream);
+                let mut line = String::new();
+                while reader.read_line(&mut line).is_ok_and(|n| n > 0) {
+                    if line.trim().is_empty() {
+                        break;
+                    }
+                    line.clear();
+                }
+                _ = write!(reader.into_inner(), "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            }
+        });
+        let store = Store::new(String::new(), String::new(), Auth::Identity(Mutex::new(None)));
+        let secret = "super-secret-identity-header";
+        let Err(error) = store.fetch_token(&endpoint, secret, "client-id").await else {
+            panic!("expected an error from a 404 identity endpoint");
+        };
+        assert!(!error.is(&[404]));
+        assert!(matches!(error, StoreError::Other(_)), "got {error:?}");
+        let text = error.to_string();
+        assert!(text.contains("404"), "{text}");
+        assert!(!text.contains(secret), "{text}");
+    }
 }

@@ -145,14 +145,17 @@ fn config() -> Result<Config> {
 
 fn api(method: &str, path: &str, body: Option<&[u8]>) -> Result<Vec<u8>> {
     let Config { url, admin_key } = config()?;
-    let agent: ureq::Agent = ureq::Agent::config_builder()
+    let mut config = ureq::Agent::config_builder()
         .timeout_global(Some(Duration::from_secs(90)))
         .http_status_as_error(false)
         // The key must not follow a redirect. With none allowed, one is reported as an error.
         .max_redirects(0)
-        .max_redirects_will_error(true)
-        .build()
-        .into();
+        .max_redirects_will_error(true);
+    if !url.to_ascii_lowercase().starts_with("https://") {
+        // init allows http:// only for this computer; never send the key in clear text to a proxy.
+        config = config.proxy(None);
+    }
+    let agent: ureq::Agent = config.build().into();
     let request = ureq::http::Request::builder()
         .method(method)
         .uri(format!("{url}{path}"))

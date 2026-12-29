@@ -443,7 +443,10 @@ impl App {
         match self.append(id, change).await {
             Ok(session) => Ok(json_reply(201, &json!({ "seq": session.last_seq, "attachmentId": file.attachment_id }))),
             Err(error) => {
-                _ = self.store.delete_file(id, &file.attachment_id).await; // The reason for the refusal matters more.
+                // Only remove the file on a definite refusal; on an internal error the entry may have been stored.
+                if matches!(error, Error::Refused { .. }) {
+                    _ = self.store.delete_file(id, &file.attachment_id).await;
+                }
                 Err(error)
             }
         }

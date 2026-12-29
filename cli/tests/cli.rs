@@ -88,14 +88,14 @@ impl Fixture {
     }
 
     fn run_with(&self, args: &[&str], stdin: &str) -> Output {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_agentcollab"))
-            .args(args)
-            .env("AGENTCOLLAB_HOME", &self.home)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
+        self.run_cmd(args, stdin, |_| {})
+    }
+
+    fn run_cmd(&self, args: &[&str], stdin: &str, setup: impl FnOnce(&mut Command)) -> Output {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_agentcollab"));
+        command.args(args).env("AGENTCOLLAB_HOME", &self.home).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+        setup(&mut command);
+        let mut child = command.spawn().unwrap();
         _ = child.stdin.take().unwrap().write_all(stdin.as_bytes()); // The command may not read it.
         let output = child.wait_with_output().unwrap();
         Output { ok: output.status.success(), out: String::from_utf8(output.stdout).unwrap(), err: String::from_utf8(output.stderr).unwrap() }
@@ -260,4 +260,30 @@ fn refusals_are_reported_and_redirects_are_not_followed() {
     f.reply.lock().unwrap().0 = format!("302 Found\r\nLocation: {}/elsewhere", f.url);
     assert!(!f.run(&["list"]).ok);
     assert_eq!(f.requests.lock().unwrap().len(), 2);
+}
+
+#[test]
+fn local_relay_ignores_proxy_environment_variables() {
+    let f = Fixture::ready();
+    let proxy = TcpListener::bind("127.0.0.1:0").unwrap();
+    let proxy_url = format!("http://{}", proxy.local_addr().unwrap());
+    let hit = Arc::new(atomic::AtomicBool::new(false));
+    let seen = hit.clone();
+    thread::spawn(move || {
+        if let Ok((mut stream, _)) = proxy.accept() {
+            seen.store(true, atomic::Ordering::SeqCst);
+            _ = write!(stream, "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        }
+    });
+    let output = f.run_cmd(&["list"], "", |cmd| {
+        cmd.env("HTTP_PROXY", &proxy_url)
+            .env("http_proxy", &proxy_url)
+            .env("ALL_PROXY", &proxy_url)
+            .env("all_proxy", &proxy_url)
+            .env_remove("NO_PROXY")
+            .env_remove("no_proxy");
+    });
+    assert!(output.ok, "{}", output.err);
+    assert_eq!(f.requests.lock().unwrap().len(), 1);
+    assert!(!hit.load(atomic::Ordering::SeqCst));
 }
