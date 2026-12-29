@@ -25,7 +25,7 @@ Needs Node 24+, Terraform, and the Azure CLI signed in with `az login`.
 
 ```sh
 npm install -g ./cli        # links the agentcollab command to this folder
-agentcollab init --url https://func-agentcollab-dev-westus2.azurewebsites.net   # provisional address
+agentcollab init --url https://example.invalid                                  # provisional address
 cp infra/terraform.tfvars.example infra/terraform.tfvars   # fill in both values
 terraform -chdir=infra init
 terraform -chdir=infra apply

@@ -1,7 +1,7 @@
 # Names follow the Cloud Adoption Framework: <type>-<workload>-<environment>-<region>
 locals {
   suffix        = "${var.workload}-${var.environment}-${var.location}"
-  function_name = "func-${local.suffix}"
+  function_name = "func-${local.suffix}-${random_string.function.result}"
   tags = {
     workload    = var.workload
     environment = var.environment
@@ -108,6 +108,13 @@ resource "azurerm_role_assignment" "main" {
 }
 
 # --- Relay ---
+
+# Function app names are global (they form the *.azurewebsites.net hostname).
+resource "random_string" "function" {
+  length  = 6
+  upper   = false
+  special = false
+}
 
 resource "azurerm_service_plan" "main" {
   name                = "asp-${local.suffix}"
