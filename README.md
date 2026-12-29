@@ -102,3 +102,7 @@ stalled the relay. **Symptoms:** requests time out or return 502 or 503, usually
   `terraform -chdir=infra apply`. At that size the relay
   handled the same uploads correctly. It costs about $0.19 per
   active hour after roughly 14 free hours a month, or around $270 for two instances busy all month.
+
+## License
+
+Source is available to read, not to reuse. See [LICENSE](LICENSE).
